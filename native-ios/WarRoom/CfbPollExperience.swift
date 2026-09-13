@@ -220,10 +220,10 @@ struct CfbPollsPreviewView: View {
             HStack(spacing: 9) {
                 pollStatus(value: liveSnapshot.map { "\($0.filedCount)" } ?? "6/8", label: "BALLOTS FILED", color: .green)
                 pollStatus(value: liveSnapshot.map { $0.official ? "OFFICIAL" : "BUILDING" } ?? "OFFICIAL", label: "4 REQUIRED", color: .yellow)
-                pollStatus(value: liveSnapshot.map { $0.revealed ? "REVEALED" : "AT LOCK" } ?? "SAT 12:00", label: "REVEAL", color: .red)
+                pollStatus(value: ballotFiled ? "UNLOCKED" : "SUBMIT FIRST", label: "MEMBERS’ VOTES", color: .red)
             }
-            if liveSnapshot?.revealed == false {
-                Text("ROOM RANKINGS STAY SEALED UNTIL THE CARD LOCKS.").font(.caption.weight(.black)).foregroundStyle(.yellow).pollPanel(color: .yellow)
+            if liveContext != nil ? liveSnapshot?.revealed != true : !ballotFiled {
+                Text("Submit your ballot to see the members’ votes.").font(.caption.weight(.black)).foregroundStyle(.yellow).pollPanel(color: .yellow)
             } else {
                 if let snapshot = liveSnapshot, !snapshot.official {
                     Label("UNOFFICIAL · \(snapshot.filedCount) OF 4 REQUIRED BALLOTS", systemImage: "exclamationmark.triangle.fill")
@@ -297,7 +297,7 @@ struct CfbPollsPreviewView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(ballotFiled ? "MY BALLOT · FILED" : "BUILD MY TOP 12").font(.caption.weight(.black)).foregroundStyle(ballotFiled ? .green : .yellow)
-                    Text(ballotFiled ? "Visible after the room poll reveals." : "Tap 12 teams in order. First tap gets your No. 1 vote.")
+                    Text(ballotFiled ? "Your ballot is final. Members’ votes are unlocked." : "Tap 12 teams in order. Submitting is final and unlocks the members’ votes.")
                         .font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.48))
                 }
                 Spacer(); Text("\(ballot.count)/12").font(.headline.weight(.black)).foregroundStyle(.yellow)
@@ -320,8 +320,8 @@ struct CfbPollsPreviewView: View {
                     }
                 }
                 Button { Task { await fileBallot() } } label: {
-                    Label("FILE MY BALLOT", systemImage: "checkmark.seal.fill").font(.headline.weight(.black)).frame(maxWidth: .infinity).padding(.vertical, 12)
-                }.buttonStyle(.borderedProminent).tint(ballot.count == 12 ? .green : .gray).disabled(ballot.count != 12)
+                    Label(liveLoading ? "SUBMITTING…" : "SUBMIT & SEE VOTES", systemImage: "checkmark.seal.fill").font(.headline.weight(.black)).frame(maxWidth: .infinity).padding(.vertical, 12)
+                }.buttonStyle(.borderedProminent).tint(ballot.count == 12 ? .green : .gray).disabled(ballot.count != 12 || liveLoading)
             }
         }.pollPanel(color: ballotFiled ? .green : .yellow)
     }
@@ -403,7 +403,7 @@ struct CfbPollsPreviewView: View {
     }
 
     @MainActor private func fileBallot() async {
-        guard ballot.count == 12 else { return }
+        guard ballot.count == 12, !liveLoading else { return }
         guard let liveContext else { ballotFiled = true; return }
         liveLoading = true
         liveError = nil
