@@ -51,11 +51,12 @@ struct WarRoomTests {
         #expect(LeagueWeekPolicy.currentWeek(sportId: "nfl", at: septemberEight) == 1)
     }
 
-    @Test func cfbWeeklyCardsFlexFromFiveThroughTenWhileNFLStaysFive() {
+    @Test func footballWeeklyCardsSupportFiveThroughThirty() {
         #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 4) == 5)
         #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 7) == 7)
-        #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 11) == 10)
-        #expect(WeeklyCardSizePolicy.size(sportId: "nfl", requested: 10) == 5)
+        #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 11) == 11)
+        #expect(WeeklyCardSizePolicy.size(sportId: "nfl", requested: 30) == 30)
+        #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 31) == 30)
     }
 
 

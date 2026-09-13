@@ -5923,8 +5923,8 @@ struct CommissionerCardBuilderView: View {
     @Environment(\.dismiss) private var dismiss
     let membership: LeagueMembership
     @State private var step = 1
-    @State private var cardSize = 10
-    @State private var games = (0..<10).map { _ in CommissionerGameDraft() }
+    @State private var cardSize = 30
+    @State private var games = (0..<30).map { _ in CommissionerGameDraft() }
     @State private var propQuestion = ""
     @State private var propA = ""
     @State private var propB = ""
@@ -5939,9 +5939,15 @@ struct CommissionerCardBuilderView: View {
     @State private var errorMessage: String?
     @State private var operationalWeek: Int
     @State private var lockedCardSize: Int?
+    @State private var manualNFL = false
+    @State private var manualSource = ""
+    @State private var manualVerified = false
+    @State private var manualWindow: DateInterval?
+    @State private var loadingManualWindow = false
+    @State private var preparingWeek = true
     init(membership: LeagueMembership) {
         self.membership = membership
-        let initialSize = SportIdentity(membership.leagues.sportId).isNFL ? 5 : 10
+        let initialSize = 30
         _cardSize = State(initialValue: initialSize)
         _games = State(initialValue: (0..<initialSize).map { _ in CommissionerGameDraft() })
         _operationalWeek = State(initialValue: membership.leagues.currentWeek)
@@ -5968,7 +5974,7 @@ struct CommissionerCardBuilderView: View {
                     .font(.subheadline.weight(.bold)).foregroundStyle(deskAccent)
                 Text("Four steps. One decision at a time.").foregroundStyle(.secondary)
                 if !identity.isNFL {
-                    Label("PULL THE BOARD · KEEP THE BEST 5–10 GAMES", systemImage: "rectangle.stack.badge.plus")
+                    Label("PULL THE BOARD · KEEP THE BEST 5–30 GAMES", systemImage: "rectangle.stack.badge.plus")
                         .font(.caption.weight(.black)).foregroundStyle(.green)
                 }
                 if isRivalryWeek {
@@ -6012,7 +6018,13 @@ struct CommissionerCardBuilderView: View {
                         Spacer()
                     }
                 }
-                .buttonStyle(.borderedProminent).tint(identity.isNFL ? .blue : .green).disabled(pullingOdds)
+                .buttonStyle(.borderedProminent).tint(identity.isNFL ? .blue : .green).disabled(pullingOdds || preparingWeek)
+                if identity.isNFL {
+                    Button("BUILD WITH MANUAL LINES") { Task { await openManualNFL() } }
+                        .disabled(pullingOdds || loadingManualWindow || preparingWeek)
+                    Text("Choose 5–30 NFL games and enter lines from a source you verified. Check the matchups and kickoff times against the official schedule.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let oddsNotice { Text(oddsNotice).font(.footnote).foregroundStyle(deskAccent) }
                 if !availableOdds.isEmpty {
                     Button("CONTINUE · \(availableOdds.count) GAMES") { step = 2 }
@@ -6021,7 +6033,7 @@ struct CommissionerCardBuilderView: View {
             }
             }
             if step == 2 && !availableOdds.isEmpty {
-                Section(identity.isNFL ? "Choose 5 · \(selectedOddsIds.count)/5" : "Choose 5–10 · \(selectedOddsIds.count)/10") {
+                Section(identity.isNFL ? "Choose 5–30 · \(selectedOddsIds.count)/30" : "Choose 5–30 · \(selectedOddsIds.count)/30") {
                     if !identity.isNFL {
                         HStack(spacing: 14) {
                             Label("TOP 10", systemImage: "star.fill").foregroundStyle(.yellow)
@@ -6075,10 +6087,40 @@ struct CommissionerCardBuilderView: View {
                     }
                 }
             }
-            if step == 2 && availableOdds.isEmpty { ForEach($games) { $game in
+            if step == 2 && availableOdds.isEmpty {
+                if manualNFL {
+                    Section("Manual lines · Week \(operationalWeek)") {
+                        Stepper("\(games.count) games", onIncrement: {
+                            guard games.count < 30 else { return }
+                            var game = CommissionerGameDraft()
+                            if let window = manualWindow { game.kickoff = max(window.start, Date().addingTimeInterval(3600)) }
+                            games.append(game)
+                            cardSize = games.count
+                        }, onDecrement: {
+                            guard games.count > 5 else { return }
+                            games.removeLast()
+                            cardSize = games.count
+                        })
+                        TextField("Odds source (for example, DraftKings)", text: $manualSource)
+                        Text("Enter the positive half-point spread, then select the favorite. Verify each matchup and kickoff with the official NFL schedule.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                ForEach($games) { $game in
                 Section("Game \((games.firstIndex(where: { $0.id == game.id }) ?? 0) + 1)") {
-                    TextField("Away team", text: $game.away).textInputAutocapitalization(.words)
-                    TextField("Home team", text: $game.home).textInputAutocapitalization(.words)
+                    if manualNFL {
+                        Picker("Away team", selection: $game.away) {
+                            Text("Choose team").tag("")
+                            ForEach(FootballTeamCatalog.teams(for: "nfl")) { Text($0.name).tag($0.name) }
+                        }
+                        Picker("Home team", selection: $game.home) {
+                            Text("Choose team").tag("")
+                            ForEach(FootballTeamCatalog.teams(for: "nfl")) { Text($0.name).tag($0.name) }
+                        }
+                    } else {
+                        TextField("Away team", text: $game.away).textInputAutocapitalization(.words)
+                        TextField("Home team", text: $game.home).textInputAutocapitalization(.words)
+                    }
                     TextField("Spread (half-points only, example: 7.5)", text: $game.spread).keyboardType(.decimalPad)
                     if let spread = Double(game.spread), !isNoPushSpread(spread) {
                         Label("Use a half-point line so every game has a winner.", systemImage: "exclamationmark.triangle.fill")
@@ -6094,10 +6136,27 @@ struct CommissionerCardBuilderView: View {
                                 .font(.caption.weight(.black)).foregroundStyle(.red)
                         }.tint(.red)
                     }
-                    DatePicker("Kickoff", selection: $game.kickoff, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                    if manualNFL, let window = manualWindow, window.end > max(window.start, Date()) {
+                        DatePicker("Kickoff", selection: $game.kickoff, in: max(window.start, Date())...window.end.addingTimeInterval(-0.001), displayedComponents: [.date, .hourAndMinute])
+                    } else {
+                        DatePicker("Kickoff", selection: $game.kickoff, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                    }
                 }
             }
-            Section { Button("BACK") { step = 1 } }
+            Section {
+                if manualNFL {
+                    Toggle("I verified these matchups, kickoff times, and lines", isOn: $manualVerified)
+                    if let issue = manualIssue { Text(issue).font(.footnote).foregroundStyle(.red) }
+                    Button("PROP QUESTION") {
+                        guard manualIssue == nil else { return }
+                        lockedCardSize = games.count
+                        cardSize = games.count
+                        prepareProp()
+                        step = 3
+                    }.disabled(manualIssue != nil)
+                }
+                Button("BACK") { step = 1 }
+            }
             }
             if step == 3 { Section("Automatic weekly prop") {
                 Label("AUTOMATED SCORING READY", systemImage: "checkmark.seal.fill")
@@ -6129,10 +6188,15 @@ struct CommissionerCardBuilderView: View {
                 }
                 ForEach(Array(cardGames.enumerated()), id: \.element.id) { index, game in
                     HStack {
-                        Text("\(index + 1). \(game.away) at \(game.home)").fontWeight(.semibold)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(index + 1). \(game.away) at \(game.home)").fontWeight(.semibold)
+                            Text(favoriteSpreadLabel(favorite: game.favorite == "away" ? game.away : game.home, spread: Double(game.spread) ?? 0.5)).font(.caption)
+                            Text(game.kickoff.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                        }
                         if game.isRivalry || (isRivalryWeek && RivalryMatchupCatalog.match(away: game.away, home: game.home) != nil) { Spacer(); Text("🔥 GRUDGE").font(.caption2.weight(.black)).foregroundStyle(.red) }
                     }
                 }
+                if manualNFL { Text("Manual source: \(manualSource)").font(.caption) }
                 Divider()
                 Text(propQuestion).fontWeight(.semibold)
                 Text("\(propA) / \(propB) · \(propPoints) points").font(.caption).foregroundStyle(.secondary)
@@ -6162,12 +6226,13 @@ struct CommissionerCardBuilderView: View {
         .tint(identity.isNFL ? .blue : .green)
         .task { await prepareLeagueWeek(); await loadRoomFavorites() }
         .contentMargins(.bottom, 36, for: .scrollContent)
+        .onChange(of: manualFingerprint) { _, _ in manualVerified = false }
         .navigationTitle("Build Card")
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top, spacing: 0) {
             if step == 2, !availableOdds.isEmpty {
                 HStack {
-                    Text(identity.isNFL ? "CHOOSE 5 GAMES" : "CHOOSE 5–10 GAMES")
+                    Text(identity.isNFL ? "CHOOSE 5–30 GAMES" : "CHOOSE 5–30 GAMES")
                         .font(.caption.weight(.black))
                     Spacer()
                     Text("\(selectedOddsIds.count) / \(selectionMaximum)")
@@ -6192,6 +6257,7 @@ struct CommissionerCardBuilderView: View {
 
     private var isComplete: Bool {
         cardGames.count == targetCardSize
+        && (!manualNFL || manualIssue == nil)
         && cardGames.allSatisfy {
             !$0.away.trimmingCharacters(in: .whitespaces).isEmpty
             && !$0.home.trimmingCharacters(in: .whitespaces).isEmpty
@@ -6212,9 +6278,9 @@ struct CommissionerCardBuilderView: View {
         if step >= 3, !selectedOddsIds.isEmpty { return selectedOddsIds.count }
         return WeeklyCardSizePolicy.size(sportId: identity.sportId, requested: cardSize)
     }
-    private var selectionMaximum: Int { identity.isNFL ? 5 : 10 }
+    private var selectionMaximum: Int { 30 }
     private var selectionCountIsValid: Bool {
-        identity.isNFL ? selectedOddsIds.count == 5 : (5...10).contains(selectedOddsIds.count)
+        (5...30).contains(selectedOddsIds.count)
     }
 
     private func resizeCard(to requestedSize: Int) {
@@ -6237,9 +6303,9 @@ struct CommissionerCardBuilderView: View {
 
     private func reopenSelection() {
         lockedCardSize = nil
-        if !identity.isNFL, games.count < 10 {
-            games.append(contentsOf: (games.count..<10).map { _ in CommissionerGameDraft() })
-            cardSize = 10
+        if !manualNFL, games.count < 30 {
+            games.append(contentsOf: (games.count..<30).map { _ in CommissionerGameDraft() })
+            cardSize = 30
             toggleOddsPopulation()
         }
         step = 2
@@ -6288,13 +6354,63 @@ struct CommissionerCardBuilderView: View {
         do {
             let feed = try await SupabaseAPI.footballOdds(token: token, leagueId: membership.leagueId, sportId: membership.leagues.sportId, weekNumber: operationalWeek)
             availableOdds = feed.games
+            games = (0..<30).map { _ in CommissionerGameDraft() }
+            cardSize = 30
+            manualNFL = false
+            lockedCardSize = nil
             selectedOddsIds = []
             let quota = feed.remaining.map { " · \($0) API requests remain" } ?? ""
-            oddsNotice = identity.isNFL
-                ? "Pulled \(feed.games.count) games\(quota). Pick 5. Try to look decisive."
-                : "Pulled \(feed.games.count) games\(quota). Keep the best 5–10, then open the prop question."
+            oddsNotice = identity.isNFL && feed.games.isEmpty
+                ? "No lines are available from the odds feed for this week. You can build with verified manual lines."
+                : identity.isNFL
+                ? "Pulled \(feed.games.count) games\(quota). Choose 5–30 games."
+                : "Pulled \(feed.games.count) games\(quota). Keep the best 5–30, then open the prop question."
         } catch { errorMessage = error.localizedDescription }
         pullingOdds = false
+    }
+
+    private var manualFingerprint: String {
+        manualSource + games.map { "\($0.away)|\($0.home)|\($0.spread)|\($0.favorite)|\($0.kickoff.timeIntervalSince1970)" }.joined(separator: ";")
+    }
+
+    private var manualIssue: String? {
+        NFLManualCardPolicy.issue(
+            entries: games.map { .init(away: $0.away, home: $0.home, spread: Double($0.spread), kickoff: $0.kickoff) },
+            source: manualSource, verified: manualVerified, window: manualWindow,
+            validTeams: Set(FootballTeamCatalog.teams(for: "nfl").map(\.name))
+        )
+    }
+
+    @MainActor private func openManualNFL() async {
+        guard let token = auth.token, !loadingManualWindow else { return }
+        loadingManualWindow = true
+        defer { loadingManualWindow = false }
+        do {
+            guard let season = try await SupabaseAPI.relevantSportSeasonWindow(token: token, sportId: "nfl"),
+                  let window = try await SupabaseAPI.sportCardWindow(token: token, sportId: "nfl", seasonKey: season.seasonKey, week: operationalWeek),
+                  let start = footballKickoffDate(window.windowStartsAt),
+                  let end = footballKickoffDate(window.windowEndsAt), end > max(start, Date()),
+                  let opens = footballKickoffDate(window.firstGameAt), Date() >= opens.addingTimeInterval(-7 * 86400) else {
+                errorMessage = "The week calendar is unavailable or this card is not open. Try again after refreshing the league."
+                return
+            }
+            manualWindow = DateInterval(start: start, end: end)
+            if !manualNFL {
+                games = (0..<5).map { _ in
+                    var game = CommissionerGameDraft()
+                    game.kickoff = max(start, Date().addingTimeInterval(3600))
+                    return game
+                }
+                manualVerified = false
+            }
+            manualNFL = true
+            availableOdds = []
+            selectedOddsIds = []
+            lockedCardSize = nil
+            cardSize = games.count
+            errorMessage = nil
+            step = 2
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func toggleOdds(_ odds: OddsGame) {
@@ -6345,6 +6461,7 @@ struct CommissionerCardBuilderView: View {
     }
 
     @MainActor private func prepareLeagueWeek() async {
+        defer { preparingWeek = false }
         guard let token = auth.token else { return }
         do { operationalWeek = try await SupabaseAPI.syncDormantLeagueWeek(token: token, leagueId: membership.leagueId) }
         catch { errorMessage = error.localizedDescription }
@@ -6352,12 +6469,16 @@ struct CommissionerCardBuilderView: View {
 
     private func publish() async {
         guard let token = auth.token else { return }
+        guard !manualNFL || manualIssue == nil else {
+            errorMessage = manualIssue
+            return
+        }
         publishing = true
         do {
             let formatter = ISO8601DateFormatter()
             let payload: [[String: Any]] = cardGames.enumerated().map { index, game in
                 ["sort_order": index, "away_team": game.away, "home_team": game.home, "spread": noPushSpread(Double(game.spread) ?? 0.5),
-                 "favorite": game.favorite, "start_time": formatter.string(from: game.kickoff), "bookmaker": "Manual", "away_rank": NSNull(), "home_rank": NSNull(),
+                 "favorite": game.favorite, "start_time": formatter.string(from: game.kickoff), "bookmaker": manualNFL ? "Manual: " + manualSource.trimmingCharacters(in: .whitespacesAndNewlines) : "Manual", "away_rank": NSNull(), "home_rank": NSNull(),
                  "is_rivalry": isRivalryWeek && (game.isRivalry || RivalryMatchupCatalog.match(away: game.away, home: game.home) != nil)]
             }
             try await SupabaseAPI.publishWeekCard(token: token, leagueId: membership.leagueId, weekNumber: operationalWeek, games: payload, propQuestion: propQuestion, propA: propA, propB: propB, propPoints: propPoints)
@@ -6369,7 +6490,7 @@ struct CommissionerCardBuilderView: View {
 
 enum WeeklyCardSizePolicy {
     static func size(sportId: String, requested: Int) -> Int {
-        SportIdentity(sportId).isNFL ? 5 : min(10, max(5, requested))
+        min(30, max(5, requested))
     }
 }
 

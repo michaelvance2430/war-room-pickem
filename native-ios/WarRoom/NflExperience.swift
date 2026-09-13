@@ -379,3 +379,28 @@ struct NflPickMissionHeader: View {
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(.blue.opacity(0.55)))
     }
 }
+
+
+/// Validation for the commissioner-entered fallback; calendar end is exclusive.
+enum NFLManualCardPolicy {
+    struct Entry {
+        let away: String
+        let home: String
+        let spread: Double?
+        let kickoff: Date
+    }
+    static func issue(entries: [Entry], source: String, verified: Bool, window: DateInterval?, validTeams: Set<String>, now: Date = Date()) -> String? {
+        guard (5...30).contains(entries.count) else { return "Choose between 5 and 30 games." }
+        guard let window else { return "Refresh the week calendar before continuing." }
+        guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "Enter the source of your lines." }
+        var used = Set<String>()
+        for entry in entries {
+            guard validTeams.contains(entry.away), validTeams.contains(entry.home) else { return "Choose both NFL teams for every game." }
+            guard used.insert(entry.away).inserted, used.insert(entry.home).inserted else { return "Each team can appear only once on the card." }
+            guard let spread = entry.spread, spread.isFinite, spread > 0, spread.truncatingRemainder(dividingBy: 1) == 0.5 else { return "Enter a positive half-point spread for every game." }
+            guard entry.kickoff > now, entry.kickoff >= window.start, entry.kickoff < window.end else { return "Every kickoff must be in this week's date range and still in the future." }
+        }
+        guard verified else { return "Verify the matchups, kickoff times, and lines before continuing." }
+        return nil
+    }
+}

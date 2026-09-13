@@ -646,6 +646,42 @@ final class FieldhouseExperienceTests: XCTestCase {
         XCTAssertEqual(plan.picks.map(\.side), Array(repeating: "home", count: 10))
     }
 
+    func testTwentyOneAndThirtyGamePublishAndPickPlans() throws {
+        for count in [21, 30] {
+            var state = FieldhouseSeasonState()
+            state.publishedGames = (0..<count).map { index in
+                FieldhouseGame(
+                    id: UUID().uuidString.lowercased(),
+                    away: "Away \(index)",
+                    home: "Home \(index)",
+                    spread: "Home \(index) -2.5",
+                    tip: "SAT 7:00 PM EST"
+                )
+            }
+            state.isCommissioner = true
+            XCTAssertTrue(state.publishCard(games: state.publishedGames, prop: .teamScores90))
+            XCTAssertEqual(try FieldhouseCardWritePlan(state: state).games.count, count)
+            state.publishedProp = .teamScores90
+            state.sideSelections = Dictionary(uniqueKeysWithValues: state.publishedGames.enumerated().map { ($0.offset, $0.element.home) })
+            state.confidenceSelections = Dictionary(uniqueKeysWithValues: (0..<count).map { ($0, $0 + 1) })
+            state.bestBetGame = 4
+            state.propAnswer = "NO"
+            state.hellfireDeployedOnCurrentCard = true
+
+            let plan = try FieldhousePickWritePlan(state: state)
+
+            XCTAssertEqual(plan.picks.count, count)
+            XCTAssertEqual(plan.bestBetGameID.uuidString.lowercased(), state.publishedGames[4].id)
+            XCTAssertEqual(plan.propChoice, "NO")
+            XCTAssertTrue(plan.usedHellfire)
+            XCTAssertEqual(plan.picks.map(\.confidence), Array(1...count))
+            XCTAssertEqual(plan.picks.map(\.side), Array(repeating: "home", count: count))
+            state.confidenceSelections[0] = 2
+            XCTAssertFalse(state.cardIsComplete)
+            XCTAssertThrowsError(try FieldhousePickWritePlan(state: state))
+        }
+    }
+
     func testAuthenticatedPickWritePlanRejectsPreviewOnlyGameIDs() {
         var state = FieldhouseSeasonState()
         XCTAssertTrue(state.publishCard(games: Array(FieldhouseGameCatalog.windowOne.prefix(10)), prop: .teamScores90))

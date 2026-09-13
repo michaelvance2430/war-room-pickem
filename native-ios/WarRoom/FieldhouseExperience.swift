@@ -550,9 +550,9 @@ struct FieldhouseCardWritePlan {
     init(state: FieldhouseSeasonState) throws {
         guard state.isCommissioner,
               state.cardIsPublished,
-              state.publishedGames.count == FieldhouseGameCatalog.weeklyCardSize,
+              (10...30).contains(state.publishedGames.count),
               let prop = state.publishedProp else {
-            throw FieldhouseRepositoryError(message: "Choose exactly ten games and an automatic prop before publishing the card.")
+            throw FieldhouseRepositoryError(message: "Choose 10–30 games and an automatic prop before publishing the card.")
         }
         let formatter = ISO8601DateFormatter()
         self.games = try state.publishedGames.enumerated().map { index, game in
@@ -740,14 +740,14 @@ struct FieldhousePickWritePlan {
     let usedHellfire: Bool
 
     init(state: FieldhouseSeasonState) throws {
-        let required = state.cardKind.requiredGameCount
+        let required = state.requiredCardGameCount
         guard state.cardIsComplete, state.publishedGames.count == required,
               let bestBetIndex = state.bestBetGame,
               state.publishedGames.indices.contains(bestBetIndex),
               let bestBetID = UUID(uuidString: state.publishedGames[bestBetIndex].id) else {
             throw FieldhouseRepositoryError(message: state.cardKind == .conferenceChampionship
                 ? "Pick all four champions, use confidence 4–3–2–1 once each, and mark one Best Bet."
-                : "Complete all ten picks, confidence points, Best Bet, and the prop before locking the card.")
+                : "Complete every pick, confidence point, Best Bet, and the prop before locking the card.")
         }
         if state.cardKind.requiresProp && state.propAnswer == nil {
             throw FieldhouseRepositoryError(message: "Answer the floor prop before locking the card.")
@@ -1707,9 +1707,11 @@ struct FieldhouseSeasonState: Codable, Equatable {
     var postseasonStatus: WarRoomPostseasonStatus {
         WarRoomPostseasonRule.status(rank: rank, playerCount: regionPlayerCount)
     }
+    var requiredCardGameCount: Int { cardKind == .conferenceChampionship ? 4 : max(10, publishedGames.count) }
+    var hasValidCardSize: Bool { cardKind == .conferenceChampionship ? publishedGames.count == 4 : (10...30).contains(publishedGames.count) }
     var cardIsComplete: Bool {
-        let count = cardKind.requiredGameCount
-        guard cardIsPublished, publishedGames.count == count, sideSelections.count == count,
+        let count = requiredCardGameCount
+        guard hasValidCardSize, cardIsPublished, publishedGames.count == count, sideSelections.count == count,
               confidenceSelections.count == count, Set(confidenceSelections.values) == Set(1...count),
               bestBetGame != nil else { return false }
         if cardKind.requiresProp && propAnswer == nil { return false }
@@ -1747,14 +1749,14 @@ struct FieldhouseSeasonState: Codable, Equatable {
     @discardableResult
     mutating func deployRegularSeasonHellfire(at date: Date) -> Bool {
         guard cardKind.allowsHellfire, regularHellfiresRemaining > 0, !picksLocked, canEditPicks(at: date),
-              publishedGames.count == FieldhouseGameCatalog.weeklyCardSize,
+              (10...30).contains(publishedGames.count),
               publishedGames.allSatisfy({ $0.favoriteTeam != nil }) else { return false }
 
         sideSelections = Dictionary(uniqueKeysWithValues: publishedGames.enumerated().map {
             ($0.offset, $0.element.favoriteTeam!)
         })
         confidenceSelections = Dictionary(uniqueKeysWithValues: publishedGames.indices.map {
-            ($0, FieldhouseGameCatalog.weeklyCardSize - $0)
+            ($0, publishedGames.count - $0)
         })
         bestBetGame = 0
         propAnswer = "YES"
@@ -1767,7 +1769,7 @@ struct FieldhouseSeasonState: Codable, Equatable {
     @discardableResult
     mutating func advanceToNextWindow(at date: Date) -> Bool {
         guard scoringIsComplete, picksLocked, date >= pickLockDate,
-              publishedGames.count == cardKind.requiredGameCount else { return false }
+              hasValidCardSize else { return false }
         if cardKind.requiresProp && (publishedProp == nil || propAnswer == nil) { return false }
 
         lastCertifiedWindow = scoringWindow
@@ -1836,8 +1838,8 @@ struct FieldhouseSeasonState: Codable, Equatable {
 
     @discardableResult
     mutating func publishCard(games: [FieldhouseGame], prop: FieldhousePropKind) -> Bool {
-        let count = FieldhouseGameCatalog.weeklyCardSize
-        guard games.count == count,
+        let count = games.count
+        guard (10...30).contains(count),
               Set(games.map(\.id)).count == count,
               games.allSatisfy({
                   (0...6).contains($0.dayOffset) &&
@@ -3532,7 +3534,7 @@ private struct FieldhouseCommissionerCommand: View {
                                     ? (state.cardKind == .conferenceChampionship ? "Four conference title games published" : "Ten games and prop published")
                                     : (state.buildCardLockedUntilOpen
                                         ? state.buildCardLockMessage
-                                        : (state.phase == .conferenceChampionships ? "Post ACC, Big 12, Big Ten, and SEC title games" : "Choose ten games and an automatic floor prop")),
+                                        : (state.phase == .conferenceChampionships ? "Post ACC, Big 12, Big Ten, and SEC title games" : "Choose 10–30 games and an automatic floor prop")),
                                 icon: "list.bullet.clipboard.fill",
                                 status: state.cardIsPublished ? "PICKS OPEN" : (state.canBuildCard ? "BUILD CARD" : "LOCKED"),
                                 color: state.cardIsPublished ? .green : (state.canBuildCard ? .yellow : .red)
@@ -3671,8 +3673,9 @@ private struct FieldhouseCardBuilder: View {
     @State private var selectedProp: FieldhousePropKind?
     private var availableGames: [FieldhouseGame] { loadedGames }
     private var selectedGames: [FieldhouseGame] { availableGames.filter { selectedIDs.contains($0.id) } }
-    private let cardSize = FieldhouseGameCatalog.weeklyCardSize
-    private var ready: Bool { selectedGames.count == cardSize && selectedProp != nil }
+    private var cardSize: Int { max(10, selectedGames.count) }
+    private let selectionMaximum = 30
+    private var ready: Bool { (10...30).contains(selectedGames.count) && selectedProp != nil }
     var body: some View {
         NavigationStack {
             ZStack {
@@ -3681,7 +3684,7 @@ private struct FieldhouseCardBuilder: View {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("WINDOW \(window) · COMMISSIONER").font(.caption2.weight(.black)).tracking(1.5).foregroundStyle(accent)
                         Text("BUILD THE CARD").font(.system(size: 36, weight: .black)).fontWidth(.condensed)
-                        Text("Pull the Division I board for this Monday–Sunday window, select exactly ten games, confirm the spreads, then choose an automatically scored three-point floor prop.")
+                        Text("Pull the Division I board for this Monday–Sunday window, select 10–30 games, confirm the spreads, then choose an automatically scored three-point floor prop.")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white.opacity(0.62))
                         Button { Task { await pullOdds() } } label: {
                             HStack(spacing: 12) {
@@ -3714,7 +3717,7 @@ private struct FieldhouseCardBuilder: View {
                                 let selected = selectedIDs.contains(game.id)
                                 Button {
                                     if selected { selectedIDs.remove(game.id) }
-                                    else if selectedIDs.count < cardSize { selectedIDs.insert(game.id) }
+                                    else if selectedIDs.count < selectionMaximum { selectedIDs.insert(game.id) }
                                 } label: {
                                     HStack(spacing: 11) {
                                         Image(systemName: selected ? "checkmark.circle.fill" : "circle").font(.title3).foregroundStyle(selected ? accent : .white.opacity(0.38))
@@ -3726,7 +3729,7 @@ private struct FieldhouseCardBuilder: View {
                                         Spacer()
                                     }
                                 }.buttonStyle(.plain)
-                                .disabled(!selected && selectedIDs.count == cardSize)
+                                .disabled(!selected && selectedIDs.count == selectionMaximum)
                                 .padding(13).background(selected ? accent.opacity(0.14) : .black.opacity(0.70), in: RoundedRectangle(cornerRadius: 13)).overlay(RoundedRectangle(cornerRadius: 13).stroke(selected ? accent : .white.opacity(0.10)))
                             }
                             VStack(alignment: .leading, spacing: 7) {
@@ -3805,10 +3808,10 @@ private struct FieldhouseCardBuilder: View {
 
     private var cardSelectionProgress: some View {
         HStack {
-            Label("\(selectedGames.count)/\(cardSize) GAMES SELECTED", systemImage: "list.bullet.clipboard.fill")
+            Label("\(selectedGames.count)/30 GAMES SELECTED", systemImage: "list.bullet.clipboard.fill")
                 .font(.caption.weight(.black))
             Spacer()
-            Text("\(max(0, cardSize - selectedGames.count)) REMAINING")
+            Text("\(max(0, 10 - selectedGames.count)) TO MINIMUM")
                 .font(.caption.weight(.black))
                 .foregroundStyle(selectedGames.count == cardSize ? .green : accent)
         }
@@ -4213,7 +4216,7 @@ private struct FieldhousePicksPage: View {
                 laneSelector
                 if lane == .makePicks && state.cardIsPublished && !state.picksLocked && !state.pickWindowIsClosed(at: now) {
                     pickProgressHeader
-                    ConfidenceUsageStrip(assignments: state.confidenceSelections, total: state.cardKind.requiredGameCount) { game in
+                    ConfidenceUsageStrip(assignments: state.confidenceSelections, total: state.requiredCardGameCount) { game in
                         withAnimation(.easeInOut(duration: 0.25)) { scroll.scrollTo(game, anchor: .top) }
                     }
                 }
@@ -4232,7 +4235,7 @@ private struct FieldhousePicksPage: View {
                         lockedUpcomingBoard
                     } else if state.pickWindowIsClosed(at: now) {
                         expiredUpcomingBoard
-                    } else if !state.cardIsPublished || state.publishedGames.count != state.cardKind.requiredGameCount {
+                    } else if !state.cardIsPublished || !state.hasValidCardSize {
                         FieldhouseHero(
                             kicker: state.phase == .conferenceChampionships ? "CHAMPIONSHIP WEEK" : "WEEK \(state.window) · ON DECK",
                             title: "CARD NOT POSTED YET",
@@ -4273,10 +4276,10 @@ private struct FieldhousePicksPage: View {
         return VStack(spacing: 12) {
             FieldhouseHero(
                 kicker: championship ? "REGULAR-SEASON FINALE" : "ON DECK · WEEK \(state.window)",
-                title: championship ? "FOUR TITLES.\nONE LAST MOVE." : "TEN GAMES.\nNO EMPTY POSSESSIONS.",
+                title: championship ? "FOUR TITLES.\nONE LAST MOVE." : "\(state.requiredCardGameCount) GAMES.\nNO EMPTY POSSESSIONS.",
                 detail: championship
                     ? "Pick each conference champion straight up, assign confidence 4–3–2–1, and mark one Best Bet."
-                    : "Pick the spread, assign confidence 1–10, mark one Best Bet, and answer the floor prop.",
+                    : "Pick the spread, assign confidence 1–\(state.requiredCardGameCount), mark one Best Bet, and answer the floor prop.",
                 icon: championship ? "trophy.fill" : "list.number"
             )
             if state.cardKind.allowsHellfire {
@@ -4308,7 +4311,7 @@ private struct FieldhousePicksPage: View {
                     if !state.cardIsComplete {
                         Text(championship
                              ? "Pick all four champions, use confidence 4–3–2–1 once each, and mark one Best Bet."
-                             : "Pick all ten games, use confidence 1–10 once each, mark one Best Bet, and answer the prop.")
+                             : "Pick all \(state.requiredCardGameCount) games, use confidence 1–\(state.requiredCardGameCount) once each, mark one Best Bet, and answer the prop.")
                             .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.52)).multilineTextAlignment(.center)
                     }
                 }
@@ -4316,7 +4319,7 @@ private struct FieldhousePicksPage: View {
     }
 
     private var pickProgressHeader: some View {
-        let required = state.cardKind.requiredGameCount
+        let required = state.requiredCardGameCount
         let made = state.sideSelections.count
         let remaining = max(0, required - made)
         let confidenceReady = state.confidenceSelections.count == required
@@ -4550,7 +4553,7 @@ private struct FieldhousePicksPage: View {
                 Text("CONFIDENCE").font(.system(size: 8, weight: .black)).foregroundStyle(.white.opacity(0.48))
                 ConfidencePicker(current: state.confidenceSelections[index],
                                  used: Set(state.confidenceSelections.filter { $0.key != index }.values),
-                                 maximum: state.cardKind.requiredGameCount,
+                                 maximum: state.requiredCardGameCount,
                                  enabled: !state.picksLocked && state.canEditPicks(at: now),
                                  accessibilityPrefix: "fieldhouse.confidence.\(index)") { value in
                     guard !state.picksLocked && state.canEditPicks(at: Date()) else { return }
