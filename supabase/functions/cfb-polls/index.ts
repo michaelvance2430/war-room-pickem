@@ -12,6 +12,7 @@ const keyFromBundle = (bundle: string, legacy: string) => {
 
 type Ranking = { id: string; name: string; market: string; rank: number; points: number; fp_votes: number };
 type Ballot = { user_id: string; ranked_team_ids: string[] };
+type PollMember = { user_id: string; display_name_override?: string | null; profiles?: { display_name?: string | null } | Array<{ display_name?: string | null }> | null };
 
 // The AP poll is published weekly. Keep one shared server copy and allow at
 // most one provider check per day; opening or refreshing the iOS screen never
@@ -62,7 +63,7 @@ Deno.serve(async (request: Request) => {
 
   const [authResponse, cardResponse] = await Promise.all([
     fetch(`${supabaseUrl}/auth/v1/user`, { headers: callerHeaders }),
-    fetch(`${supabaseUrl}/rest/v1/week_cards?select=lock_time&league_id=eq.${encodeURIComponent(leagueId)}&week_number=eq.${requestedWeek}&limit=1`, { headers: serviceHeaders }),
+    fetch(`${supabaseUrl}/rest/v1/week_cards?select=lock_time,card_games(start_time)&league_id=eq.${encodeURIComponent(leagueId)}&week_number=eq.${requestedWeek}&limit=1`, { headers: serviceHeaders }),
   ]);
   if (!authResponse.ok) return reply({ error: "Could not verify league membership" }, 403);
   const user = await authResponse.json();
@@ -75,8 +76,16 @@ Deno.serve(async (request: Request) => {
   const membership = (await membershipResponse.json())?.[0];
   const league = Array.isArray(membership?.leagues) ? membership.leagues[0] : membership?.leagues;
   if (!membership || league?.sport_id !== "cfb") return reply({ error: "CFB league membership required" }, 403);
-  const card = cardResponse.ok ? (await cardResponse.json())?.[0] : null;
-  const revealAt = card?.lock_time || new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+  if (!cardResponse.ok) return reply({ error: "Could not load the card deadline" }, 503);
+  const card = (await cardResponse.json())?.[0];
+  // Match the native card: first kickoff is the deadline, with explicit lock
+  // time as a fallback. Never invent a deadline relative to a page refresh.
+  const kickoffs = (card?.card_games || [])
+    .map((game: { start_time?: string }) => Date.parse(game.start_time || ""))
+    .filter((time: number) => Number.isFinite(time));
+  const revealTime = kickoffs.length > 0 ? Math.min(...kickoffs) : Date.parse(card?.lock_time || "");
+  if (!Number.isFinite(revealTime)) return reply({ error: "The card schedule is not available yet" }, 409);
+  const revealAt = new Date(revealTime).toISOString();
 
   const cacheBase = `${supabaseUrl}/rest/v1/cfb_ap_polls`;
   let cached: any = null;
@@ -103,26 +112,55 @@ Deno.serve(async (request: Request) => {
 
   const ballotBase = `${supabaseUrl}/rest/v1/cfb_member_ballots`;
   const selector = `league_id=eq.${encodeURIComponent(leagueId)}&season=eq.${season}&week=eq.${requestedWeek}`;
+  const ownResponse = await fetch(`${ballotBase}?${selector}&user_id=eq.${encodeURIComponent(user.id)}&select=ranked_team_ids`, { headers: serviceHeaders });
+  if (!ownResponse.ok) return reply({ error: "Could not load your ballot" }, 503);
+  const existing = (await ownResponse.json())?.[0]?.ranked_team_ids as string[] | undefined;
   if (body.action === "save") {
     const ids = Array.isArray(body.rankedTeamIds) ? body.rankedTeamIds.map(String) : [];
-    const validIDs = new Set((cached.rankings || []).map((ranking: Ranking) => ranking.id));
-    if (ids.length !== 12 || new Set(ids).size !== 12 || ids.some((id: string) => !validIDs.has(id))) return reply({ error: "Choose 12 unique AP-ranked teams" }, 400);
-    if (Date.now() >= Date.parse(revealAt)) return reply({ error: "This ballot is already locked" }, 409);
-    const saveResponse = await fetch(`${ballotBase}?on_conflict=league_id,season,week,user_id`, {
-      method: "POST", headers: { ...serviceHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify({ league_id: leagueId, season, week: requestedWeek, user_id: user.id, ranked_team_ids: ids, reveal_at: revealAt, updated_at: new Date().toISOString() }),
-    });
-    if (!saveResponse.ok) return reply({ error: "The room rejected that ballot" }, 500);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(ids)) return reply({ error: "Your submitted ballot is final" }, 409);
+    if (!existing) {
+      const validIDs = new Set((cached.rankings || []).map((ranking: Ranking) => ranking.id));
+      if (ids.length !== 12 || new Set(ids).size !== 12 || ids.some((id: string) => !validIDs.has(id))) return reply({ error: "Choose 12 unique AP-ranked teams" }, 400);
+      if (Date.now() >= Date.parse(revealAt)) return reply({ error: "This ballot is already locked" }, 409);
+      // Insert only: the primary key prevents concurrent submissions overwriting
+      // the first ballot, even if both requests passed the read above.
+      const saveResponse = await fetch(ballotBase, {
+        method: "POST", headers: { ...serviceHeaders, Prefer: "return=minimal" },
+        body: JSON.stringify({ league_id: leagueId, season, week: requestedWeek, user_id: user.id, ranked_team_ids: ids, reveal_at: revealAt, updated_at: new Date().toISOString() }),
+      });
+      if (saveResponse.status === 409) return reply({ error: "Your ballot has already been submitted and is final" }, 409);
+      if (!saveResponse.ok) return reply({ error: "The room rejected that ballot" }, 500);
+    }
   }
 
   const ballotsResponse = await fetch(`${ballotBase}?${selector}&select=user_id,ranked_team_ids`, { headers: serviceHeaders });
-  const ballots: Ballot[] = ballotsResponse.ok ? await ballotsResponse.json() : [];
-  const revealed = Date.now() >= Date.parse(revealAt);
+  if (!ballotsResponse.ok) return reply({ error: "Could not load the members' votes" }, 503);
+  const ballots: Ballot[] = await ballotsResponse.json();
   const own = ballots.find((ballot) => ballot.user_id === user.id)?.ranked_team_ids || [];
+  const revealed = own.length === 12 && new Set(own).size === 12;
+  let revealedBallots: Array<{ voterId: string; voterName: string; rankedTeamIds: string[] }> = [];
+  if (revealed && ballots.length > 0) {
+    const voterIds = [...new Set(ballots.map((ballot) => ballot.user_id))];
+    const memberSelector = voterIds.join(",");
+    const membersResponse = await fetch(
+      `${supabaseUrl}/rest/v1/memberships?league_id=eq.${encodeURIComponent(leagueId)}&user_id=in.(${memberSelector})&select=user_id,display_name_override,profiles(display_name)`,
+      { headers: serviceHeaders },
+    );
+    const members: PollMember[] = membersResponse.ok ? await membersResponse.json() : [];
+    const names = new Map(members.map((member) => {
+      const profile = Array.isArray(member.profiles) ? member.profiles[0] : member.profiles;
+      return [member.user_id, member.display_name_override || profile?.display_name || "League Member"];
+    }));
+    revealedBallots = ballots.map((ballot) => ({
+      voterId: ballot.user_id,
+      voterName: names.get(ballot.user_id) || "League Member",
+      rankedTeamIds: ballot.ranked_team_ids,
+    }));
+  }
   return reply({
     season: cached.season, pollWeek: cached.week, roomWeek: requestedWeek, pollName: cached.poll_name,
     effectiveAt: cached.effective_at, fetchedAt: cached.fetched_at, rankings: cached.rankings,
     filedCount: new Set(ballots.map((ballot) => ballot.user_id)).size, official: new Set(ballots.map((ballot) => ballot.user_id)).size >= 4,
-    revealAt, revealed, ownBallot: own, memberResults: revealed ? aggregate(ballots) : [],
+    revealAt, revealed, ownBallot: own, memberResults: revealed ? aggregate(ballots) : [], revealedBallots,
   });
 });
