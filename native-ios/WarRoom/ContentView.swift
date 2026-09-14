@@ -1924,10 +1924,16 @@ private struct LoginView: View {
     @EnvironmentObject private var auth: AuthStore
     @State private var email = ""
     @State private var password = ""
+    @State private var showingPassword = false
+    @FocusState private var passwordFocus: PasswordFocus?
     @State private var displayName = ""
     @State private var working = false
     @State private var creating = false
     @State private var acceptedCommunityTerms = false
+
+    private enum PasswordFocus: Hashable {
+        case hidden, visible
+    }
 
     private var cleanEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var cleanDisplayName: String { displayName.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1974,9 +1980,41 @@ private struct LoginView: View {
                 .textContentType(.username)
                 .padding().background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(.green.opacity(0.32)))
-                SecureField("Password", text: $password)
-                .textContentType(creating ? .newPassword : .password)
-                .padding().background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                HStack(spacing: 8) {
+                    Group {
+                        if showingPassword {
+                            TextField("Password", text: $password)
+                                .focused($passwordFocus, equals: .visible)
+                        } else {
+                            SecureField("Password", text: $password)
+                                .focused($passwordFocus, equals: .hidden)
+                        }
+                    }
+                    .textContentType(creating ? .newPassword : .password)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("login.password")
+
+                    Button {
+                        let wasEditing = passwordFocus != nil
+                        showingPassword.toggle()
+                        if wasEditing {
+                            passwordFocus = showingPassword ? .visible : .hidden
+                        }
+                    } label: {
+                        Image(systemName: showingPassword ? "eye.slash" : "eye")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.green)
+                    .accessibilityLabel(showingPassword ? "Hide password" : "Show password")
+                    .accessibilityIdentifier("login.passwordVisibility")
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 4)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(.green.opacity(0.32)))
                 if creating {
                     Text("Password must be at least 8 characters.")
@@ -2038,7 +2076,7 @@ private struct LoginView: View {
             .tint(.green)
                 .disabled(working || !canSubmit)
                 Button(creating ? "Already have an account? Sign in" : "New here? Create account") {
-                creating.toggle(); auth.errorMessage = nil; auth.noticeMessage = nil
+                creating.toggle(); showingPassword = false; auth.errorMessage = nil; auth.noticeMessage = nil
                 }
                 .frame(maxWidth: .infinity).foregroundStyle(.green)
                 Text("Same league. Same grudges. Smaller screen.")
