@@ -1,6 +1,7 @@
 
 import SwiftUI
 import UIKit
+import PhotosUI
 
 enum SeasonOpeningPolicy {
     static func storageKey(userID: UUID, sportID: String, week: Int) -> String {
@@ -6921,6 +6922,12 @@ struct LockerRoomView: View {
     @State private var league: LeagueMembership?
     @State private var messages: [LockerMessage] = []
     @State private var draft = ""
+    @State private var draftID = UUID()
+    @State private var replyingTo: LockerMessage?
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var photoData: Data?
+    @State private var uploadedPhotoPath: String?
+    @State private var preparingPhoto = false
     @State private var loading = true
     @State private var sending = false
     @State private var reactingTo: String?
@@ -6971,51 +6978,10 @@ struct LockerRoomView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 14) {
-                                VStack(alignment: .leading, spacing: 7) {
-                                    HStack {
-                                        Label(liveWireTitle, systemImage: "bolt.fill")
-                                            .font(.caption2.weight(.black)).tracking(2).foregroundStyle(accent)
-                                        Spacer()
-                                        Text("\(messages.count) RECEIPT\(messages.count == 1 ? "" : "S")")
-                                            .font(.caption2.weight(.black)).tracking(1).foregroundStyle(.white.opacity(0.45))
-                                    }
-                                    Text("THE LOCKER\nROOM").font(.system(size: 38, weight: .black)).fontWidth(.condensed).lineSpacing(-5)
-                                    Text("NO PRESS. NO PR TEAM. NO ALIBIS.").font(.system(size: 9, weight: .black)).tracking(1.6).foregroundStyle(.red)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(20)
-                                .background(LinearGradient(colors: [.black.opacity(0.88), .red.opacity(0.18)], startPoint: .leading, endPoint: .trailing), in: UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24))
-                                .overlay(alignment: .leading) { Rectangle().fill(.red).frame(width: 4).padding(.vertical, 12) }
-                                .overlay(UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24).stroke(.red.opacity(0.5)))
+                                roomHeader
 
                                 ForEach(visibleMessages) { message in
-                                    LockerBubble(
-                                        message: message,
-                                        currentUserId: auth.user?.id,
-                                        sportId: league?.leagues.sportId ?? leagueOverride?.leagues.sportId ?? "cfb",
-                                        trophy: latestTrophyByUser[message.userId],
-                                        reactingTo: reactingTo,
-                                        onReaction: { emoji in Task { await react(to: message, emoji: emoji) } },
-                                        onReport: { Task { await report(message) } },
-                                        onBlock: {
-                                            safety.block(message.userId)
-                                            reportNotice = "\(message.authorName) is blocked. Their Locker Room messages are now hidden on this device."
-                                        }
-                                    )
-                                    .id(message.id)
-                                    .contextMenu {
-                                        if message.userId != auth.user?.id {
-                                            Button {
-                                                Task { await report(message) }
-                                            } label: {
-                                                Label("Report Message", systemImage: "exclamationmark.bubble.fill")
-                                            }
-                                            Button(role: .destructive) {
-                                                safety.block(message.userId)
-                                            } label: {
-                                                Label("Block Player", systemImage: "person.crop.circle.badge.xmark")
-                                            }
-                                        }
-                                    }
+                                    messageRow(message, proxy: proxy)
                                 }
 
                                 Color.clear
@@ -7055,6 +7021,7 @@ struct LockerRoomView: View {
             }
             .safeAreaInset(edge: .bottom) { composer }
             .task(id: leagueOverride?.leagueId ?? auth.selectedLeagueId) { await load() }
+            .task(id: pickedPhoto) { await preparePhoto() }
             .alert("LOCKER ROOM REPORT", isPresented: Binding(get: { reportNotice != nil }, set: { if !$0 { reportNotice = nil } })) {
                 Button("OK") { reportNotice = nil }
                 Button("CONTACT SUPPORT") { openURL(AppLinks.support) }
@@ -7064,12 +7031,96 @@ struct LockerRoomView: View {
         }
     }
 
+    private var roomHeader: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label(liveWireTitle, systemImage: "bolt.fill")
+                    .font(.caption2.weight(.black)).tracking(2).foregroundStyle(accent)
+                Spacer()
+                Text("\(messages.count) RECEIPT\(messages.count == 1 ? "" : "S")")
+                    .font(.caption2.weight(.black)).tracking(1).foregroundStyle(.white.opacity(0.45))
+            }
+            Text("THE LOCKER\nROOM").font(.system(size: 38, weight: .black)).fontWidth(.condensed).lineSpacing(-5)
+            Text("NO PRESS. NO PR TEAM. NO ALIBIS.").font(.system(size: 9, weight: .black)).tracking(1.6).foregroundStyle(.red)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(20)
+        .background(LinearGradient(colors: [.black.opacity(0.88), .red.opacity(0.18)], startPoint: .leading, endPoint: .trailing), in: UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24))
+        .overlay(alignment: .leading) { Rectangle().fill(.red).frame(width: 4).padding(.vertical, 12) }
+        .overlay(UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24).stroke(.red.opacity(0.5)))
+
+    }
+
+    private func messageRow(_ message: LockerMessage, proxy: ScrollViewProxy) -> some View {
+        LockerBubble(
+            message: message,
+            currentUserId: auth.user?.id,
+            sportId: league?.leagues.sportId ?? leagueOverride?.leagues.sportId ?? "cfb",
+            trophy: latestTrophyByUser[message.userId],
+            reactingTo: reactingTo,
+            replyParent: visibleMessages.first { $0.id == message.replyToId },
+            onReply: { replyingTo = message; composerFocused = true },
+            onOpenReply: { if let id = message.replyToId { withAnimation { proxy.scrollTo(id, anchor: .center) } } },
+            onReaction: { emoji in Task { await react(to: message, emoji: emoji) } },
+            onReport: { Task { await report(message) } },
+            onBlock: {
+                safety.block(message.userId)
+                reportNotice = "\(message.authorName) is blocked. Their Locker Room messages are now hidden on this device."
+            }
+        )
+        .id(message.id)
+        .contextMenu {
+            if message.userId != auth.user?.id {
+                Button {
+                    Task { await report(message) }
+                } label: {
+                    Label("Report Message", systemImage: "exclamationmark.bubble.fill")
+                }
+                Button(role: .destructive) {
+                    safety.block(message.userId)
+                } label: {
+                    Label("Block Player", systemImage: "person.crop.circle.badge.xmark")
+                }
+            }
+        }
+    }
+
+
+
     private var composer: some View {
         VStack(spacing: 6) {
             if let errorMessage {
                 Text(errorMessage).font(.caption).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let replyingTo {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Replying to \(replyingTo.authorName)").font(.caption.weight(.bold))
+                        Text(replyingTo.replyPreview).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { self.replyingTo = nil } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }
+                        .accessibilityLabel("Cancel reply")
+                }.foregroundStyle(accent)
+            }
+            if preparingPhoto { ProgressView("Preparing photo…") }
+            if let photoData, let preview = UIImage(data: photoData) {
+                HStack {
+                    Image(uiImage: preview).resizable().scaledToFit().frame(height: 80).clipShape(RoundedRectangle(cornerRadius: 8))
+                    Text("Photo ready").font(.caption)
+                    Spacer()
+                    Button {
+                        self.photoData = nil; pickedPhoto = nil; uploadedPhotoPath = nil
+                    } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }
+                    .accessibilityLabel("Remove attached photo")
+                }
+            }
             HStack(alignment: .bottom, spacing: 10) {
+                PhotosPicker(selection: $pickedPhoto, matching: .images) {
+                    Image(systemName: "photo.badge.plus").frame(width: 44, height: 44)
+                }
+                .foregroundStyle(accent)
+                .accessibilityLabel("Attach photo from your phone")
+                .disabled(preparingPhoto)
                 TextField("Deliver a questionable take…", text: $draft, axis: .vertical)
                     .focused($composerFocused)
                     .lineLimit(1...4)
@@ -7085,7 +7136,7 @@ struct LockerRoomView: View {
                     else { Image(systemName: "arrow.up").fontWeight(.black).frame(width: 42, height: 42) }
                 }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.circle).tint(.red)
-                .disabled(cleanDraft.isEmpty || sending || league == nil)
+                .disabled((cleanDraft.isEmpty && photoData == nil) || sending || preparingPhoto || league == nil)
             }
             HStack {
                 Text(cleanDraft.isEmpty ? "Receipts last longer than courage." : "\(draft.count)/280")
@@ -7100,12 +7151,23 @@ struct LockerRoomView: View {
             }
             .font(.caption2).foregroundStyle(.secondary)
         }
+        .disabled(sending)
         .padding(.horizontal).padding(.top, 8).padding(.bottom, 4)
         .background(.black.opacity(0.90))
         .overlay(alignment: .top) { Rectangle().fill(LinearGradient(colors: [.red, accent], startPoint: .leading, endPoint: .trailing)).frame(height: 2) }
     }
 
     private func load() async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--locker-preview") {
+            messages = [LockerMessage(id: UUID(uuidString: "30000000-0000-0000-0000-000000000001")!,
+                                      leagueId: UUID(), userId: UUID(), body: "Who has the best picks this week?",
+                                      createdAt: "2026-09-14T12:00:00Z", profiles: nil, lockerMessageReactions: [])]
+            loading = false
+            return
+        }
+        #endif
+
         guard let token = auth.token, let user = auth.user else { return }
         loading = messages.isEmpty
         do {
@@ -7114,6 +7176,10 @@ struct LockerRoomView: View {
                 active = leagueOverride
             } else {
                 active = try await SupabaseAPI.activeLeague(token: token, userId: user.id, preferredLeagueId: auth.selectedLeagueId)
+            }
+            if let previous = league, previous.leagueId != active.leagueId {
+                messages = []; draft = ""; draftID = UUID(); replyingTo = nil
+                pickedPhoto = nil; photoData = nil; uploadedPhotoPath = nil
             }
             league = active
             async let loadedMessages = SupabaseAPI.lockerMessages(token: token, leagueId: active.leagueId)
@@ -7133,23 +7199,49 @@ struct LockerRoomView: View {
 
     private func send() async {
         guard let token = auth.token, let user = auth.user, let league else { return }
-        let text = cleanDraft
-        guard !text.isEmpty else { return }
+        guard !sending, !preparingPhoto, !cleanDraft.isEmpty || photoData != nil else { return }
+        let text = cleanDraft.isEmpty ? "Photo" : cleanDraft
         if LockerContentSafety.violation(in: text) != nil {
             errorMessage = "That message violates the Locker Room safety rules and was not posted."
             return
         }
         sending = true
         do {
-            try await SupabaseAPI.postLockerMessage(token: token, leagueId: league.leagueId, userId: user.id, body: text)
-            draft = ""
-            messages = try await SupabaseAPI.lockerMessages(token: token, leagueId: league.leagueId)
-            LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, messages: messages)
-            errorMessage = nil
+            if let photoData, uploadedPhotoPath == nil {
+                uploadedPhotoPath = try await SupabaseAPI.uploadLockerPhoto(token: token, leagueId: league.leagueId, userId: user.id, jpeg: photoData)
+            }
+            try await SupabaseAPI.postLockerMessage(token: token, leagueId: league.leagueId, userId: user.id, body: text,
+                                                   id: draftID, replyToId: replyingTo?.id, imagePath: uploadedPhotoPath)
+            draft = ""; draftID = UUID(); replyingTo = nil
+            photoData = nil; pickedPhoto = nil; uploadedPhotoPath = nil
+            do {
+                messages = try await SupabaseAPI.lockerMessages(token: token, leagueId: league.leagueId)
+                LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, messages: messages)
+                errorMessage = nil
+            } catch {
+                errorMessage = "Your post was saved. Pull down to refresh the room."
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
         sending = false
+    }
+
+    @MainActor private func preparePhoto() async {
+        guard let item = pickedPhoto else { return }
+        preparingPhoto = true
+        defer { preparingPhoto = false }
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw LockerPhotoError(message: "That photo could not be opened. Choose another image.")
+            }
+            let jpeg = try await Task.detached(priority: .userInitiated) { try LockerPhotoPolicy.prepare(data) }.value
+            try Task.checkCancellation()
+            photoData = jpeg
+            uploadedPhotoPath = nil
+            errorMessage = nil
+        } catch is CancellationError { }
+        catch { errorMessage = error.localizedDescription }
     }
 
     private func report(_ message: LockerMessage) async {
@@ -7191,6 +7283,9 @@ private struct LockerBubble: View {
     let sportId: String
     let trophy: ProfileTrophy?
     let reactingTo: String?
+    let replyParent: LockerMessage?
+    let onReply: () -> Void
+    let onOpenReply: () -> Void
     let onReaction: (String) -> Void
     let onReport: () -> Void
     let onBlock: () -> Void
@@ -7238,9 +7333,30 @@ private struct LockerBubble: View {
                         .accessibilityLabel("Safety options for \(message.authorName)")
                     }
                 }
-                Text(message.body)
-                    .font(.body.weight(.medium)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: isMine ? .trailing : .leading)
+                if message.replyToId != nil {
+                    Button(action: onOpenReply) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(replyParent.map { "Reply to \($0.authorName)" } ?? "Reply to an unavailable post")
+                                .font(.caption.weight(.bold))
+                            if let replyParent { Text(replyParent.replyPreview).font(.caption).lineLimit(2) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .disabled(replyParent == nil)
+                }
+                if let path = message.photoPath { LockerPhotoView(path: path) }
+                if !message.displayBody.isEmpty {
+                    Text(message.displayBody)
+                        .font(.body.weight(.medium)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: isMine ? .trailing : .leading)
+                }
+                Button(action: onReply) {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left")
+                        .font(.caption.weight(.bold)).frame(minHeight: 32)
+                }.buttonStyle(.plain).foregroundStyle(mineAccent)
+                    .accessibilityLabel("Reply to \(message.authorName)")
                 HStack(spacing: 5) {
                     ForEach(emojis, id: \.self) { emoji in
                         let reactions = message.lockerMessageReactions.filter { $0.emoji == emoji }

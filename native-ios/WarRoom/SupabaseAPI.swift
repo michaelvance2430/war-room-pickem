@@ -1125,7 +1125,17 @@ struct LockerMessage: Decodable, Identifiable, Sendable {
     let profiles: Profile?
     let lockerMessageReactions: [LockerReaction]
 
+    var replyToId: UUID? = nil
+    var imagePath: String? = nil
+
     var authorName: String { profiles?.displayName ?? "Player" }
+    var photoPath: String? {
+        let candidate = imagePath ?? (body.hasPrefix("WR_IMG|") ? String(body.dropFirst(7)) : nil)
+        guard let candidate, LockerPhotoPolicy.validPath(candidate, leagueId: leagueId, userId: userId) else { return nil }
+        return candidate
+    }
+    var displayBody: String { body.hasPrefix("WR_IMG|") ? (photoPath == nil ? "Photo unavailable" : "") : (photoPath != nil && body == "Photo" ? "" : body) }
+    var replyPreview: String { displayBody.isEmpty ? "Photo" : displayBody }
 
     enum CodingKeys: String, CodingKey {
         case id, body, profiles
@@ -1133,6 +1143,8 @@ struct LockerMessage: Decodable, Identifiable, Sendable {
         case userId = "user_id"
         case createdAt = "created_at"
         case lockerMessageReactions = "locker_message_reactions"
+        case replyToId = "reply_to_id"
+        case imagePath = "image_path"
     }
 }
 
@@ -2743,30 +2755,48 @@ enum SupabaseAPI {
     static func lockerMessages(token: String, leagueId: UUID) async throws -> [LockerMessage] {
         var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/locker_messages"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "select", value: "id,league_id,user_id,body,created_at,profiles(display_name,avatar_url,equipped_border_id),locker_message_reactions(id,user_id,emoji)"),
+            URLQueryItem(name: "select", value: "*,profiles(display_name,avatar_url,equipped_border_id),locker_message_reactions(id,user_id,emoji)"),
             URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
             URLQueryItem(name: "order", value: "created_at.desc"),
             URLQueryItem(name: "limit", value: "100"),
         ]
         let rows = try await send(authorizedRequest(url: components.url!, token: token), as: [LockerMessage].self)
         return rows
-            .filter { !$0.body.hasPrefix("WR_RX|") && !$0.body.hasPrefix("WR_FUN|") && !$0.body.hasPrefix("WR_IMG|") }
+            .filter { !$0.body.hasPrefix("WR_RX|") && !$0.body.hasPrefix("WR_FUN|") }
             .reversed()
     }
 
-    static func postLockerMessage(token: String, leagueId: UUID, userId: UUID, body: String) async throws {
+    static func postLockerMessage(token: String, leagueId: UUID, userId: UUID, body: String,
+                                  id: UUID = UUID(), replyToId: UUID? = nil, imagePath: String? = nil) async throws {
         var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/locker_messages"), token: token)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("return=minimal", forHTTPHeaderField: "Prefer")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var payload: [String: Any] = [
+            "id": id.uuidString.lowercased(),
             "league_id": leagueId.uuidString.lowercased(),
             "user_id": userId.uuidString.lowercased(),
             "body": body,
-        ])
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw RequestError(message: "The room rejected that one. Try again.")
+        ]
+        if let replyToId { payload["reply_to_id"] = replyToId.uuidString.lowercased() }
+        if let imagePath { payload["image_path"] = imagePath }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw RequestError(message: "The post could not be saved. Your draft is still here. If replying, the original post may have been removed.")
+            }
+        } catch {
+            // A timed-out POST may already have succeeded. Reusing the draft ID
+            // and checking it prevents a retry from creating duplicate posts.
+            var components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+            components.queryItems = [URLQueryItem(name: "select", value: "id"),
+                                     URLQueryItem(name: "id", value: "eq.\(id.uuidString.lowercased())"),
+                                     URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())")]
+            struct Receipt: Decodable { let id: UUID }
+            if let rows = try? await send(authorizedRequest(url: components.url!, token: token), as: [Receipt].self),
+               rows.contains(where: { $0.id == id }) { return }
+            throw error
         }
     }
 
