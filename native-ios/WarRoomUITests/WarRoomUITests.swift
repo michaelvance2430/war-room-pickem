@@ -10,6 +10,25 @@ import XCTest
 final class WarRoomUITests: XCTestCase {
 
     @MainActor
+    func testAccountDeletionIsVisibleWithoutScrollingAndCanBeCancelled() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--account-settings-preview"]
+        app.launch()
+        let account = app.buttons["account-settings-open"]
+        XCTAssertTrue(account.waitForExistence(timeout: 5))
+        XCTAssertTrue(account.isHittable)
+        account.tap()
+        let deletion = app.buttons["delete-account-open"]
+        XCTAssertTrue(deletion.waitForExistence(timeout: 5))
+        XCTAssertTrue(deletion.isHittable)
+        deletion.tap()
+        XCTAssertTrue(app.buttons["Delete Account Permanently"].waitForExistence(timeout: 3))
+        XCTAssertEqual(app.secureTextFields.count, 0)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(deletion.isHittable)
+    }
+
+    @MainActor
     func testPatreonConnectionExplainsAccountLinkWithoutSellingGameplay() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--patreon-preview"]

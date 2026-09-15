@@ -80,6 +80,40 @@ final class LockerSafetyStore: ObservableObject {
     }
 }
 
+struct AccountSettingsAccess: ViewModifier {
+    @State private var showingAccountSettings = false
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .top, spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button { showingAccountSettings = true } label: {
+                        Label("Account", systemImage: "person.crop.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                    }
+                    .accessibilityIdentifier("account-settings-open")
+                }
+                .foregroundStyle(.white).background(.black)
+            }
+            .sheet(isPresented: $showingAccountSettings) {
+                NavigationStack {
+                    SafetyAndSupportView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showingAccountSettings = false }
+                            }
+                        }
+                }
+            }
+    }
+}
+
+extension View {
+    func accountSettingsAccess() -> some View { modifier(AccountSettingsAccess()) }
+}
+
 struct SafetyAndSupportView: View {
     @EnvironmentObject private var auth: AuthStore
     @State private var showingDeleteConfirmation = false
@@ -88,6 +122,19 @@ struct SafetyAndSupportView: View {
 
     var body: some View {
         List {
+            Section("Account") {
+                Text("Deleting your account permanently removes your login and personal profile information. Completed league results remain as anonymized historical records so past standings do not change.")
+                if let deletionError {
+                    Text(deletionError).foregroundStyle(.red)
+                }
+                Button("Delete Account", role: .destructive) {
+                    showingDeleteConfirmation = true
+                }
+                .accessibilityIdentifier("delete-account-open")
+                .disabled(deleting)
+                if deleting { ProgressView("Deleting your account…") }
+            }
+
             Section("Policies") {
                 Link("Privacy Policy", destination: AppLinks.privacy)
                 Link("Terms of Use", destination: AppLinks.terms)
@@ -99,18 +146,10 @@ struct SafetyAndSupportView: View {
                 Link("Contact \(AppLinks.supportEmail)", destination: URL(string: "mailto:\(AppLinks.supportEmail)")!)
             }
 
-            Section("Account") {
-                Text("Deleting your account removes your login and personal profile information. Completed league results remain as anonymized historical records so past standings do not change.")
-                if let deletionError {
-                    Text(deletionError).foregroundStyle(.red)
-                }
-                Button("Delete Account", role: .destructive) {
-                    showingDeleteConfirmation = true
-                }
-                .disabled(deleting)
-            }
         }
-        .navigationTitle("Privacy & Safety")
+        .navigationTitle("Account Settings")
+        .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(deleting)
         .confirmationDialog(
             "Permanently delete your account?",
             isPresented: $showingDeleteConfirmation,
@@ -127,6 +166,7 @@ struct SafetyAndSupportView: View {
 
     private func deleteAccount() async {
         deleting = true
+        deletionError = nil
         deletionError = nil
         do {
             try await auth.deleteAccount()

@@ -2811,9 +2811,16 @@ enum SupabaseAPI {
         ])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let message = (try? JSONDecoder().decode(APIError.self, from: data).message)
-                ?? "Account deletion is temporarily unavailable. Contact \(AppLinks.supportEmail) for help."
+            let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let message = payload?["blocked"] as? String == "commissioner"
+                ? "You still own a league. Transfer its commissioner role before deleting your account. Nothing has been deleted."
+                : (payload?["error"] as? String ?? payload?["message"] as? String
+                   ?? "Account deletion could not be completed. Please try again.")
             throw RequestError(message: message)
+        }
+        let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard payload?["ok"] as? Bool == true, payload?["stage"] as? String == "complete" else {
+            throw RequestError(message: "Account deletion has not been confirmed. Please try again.")
         }
     }
 

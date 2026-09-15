@@ -68,6 +68,21 @@ class ReleaseGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify(evidence)
 
+    def test_review_cannot_skip_physical_recording_or_owner_resolution(self):
+        receipt = {'build': self.contract['build'], 'source_sha256': 'tested-source'}
+        review = dict(receipt, checks={name: 'passed' for name in self.contract['review_checks']})
+        for name in self.contract['review_checks']:
+            incomplete = copy.deepcopy(review)
+            incomplete['checks'][name] = 'pending'
+            with self.assertRaisesRegex(ValueError, name):
+                gate.validate_review(self.contract, incomplete, receipt)
+
+    def test_review_cannot_reuse_an_old_builds_recording_evidence(self):
+        receipt = {'build': self.contract['build'], 'source_sha256': 'tested-source'}
+        review = {'build': '32', 'source_sha256': 'old-source'}
+        with self.assertRaisesRegex(ValueError, 'another build'):
+            gate.validate_review(self.contract, review, receipt)
+
 
 if __name__ == '__main__':
     unittest.main()

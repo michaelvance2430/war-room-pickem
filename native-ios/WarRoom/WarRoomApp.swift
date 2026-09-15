@@ -10,6 +10,11 @@ struct WarRoomApp: App {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--locker-preview") {
                 LockerRoomView().environmentObject(auth)
+            } else if ProcessInfo.processInfo.arguments.contains("--account-settings-preview") {
+                Text("Account access preview")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accountSettingsAccess()
+                    .environmentObject(auth)
             } else if ProcessInfo.processInfo.arguments.contains("--dispatch-navigation-preview") {
                 NavigationStack {
                     NavigationLink("Open Dispatch") {
