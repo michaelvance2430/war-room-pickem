@@ -61,14 +61,14 @@ Deno.serve(async (request) => {
   const token = request.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   if (!token) return json({ error: "Authentication required" }, 401);
 
-  let body: { password?: string; confirmation?: string };
+  let body: { confirmation?: string };
   try {
     body = await request.json();
   } catch {
     return json({ error: "Invalid request" }, 400);
   }
-  if (!body.password || body.confirmation !== CONFIRMATION) {
-    return json({ error: "Confirmation and password are required" }, 400);
+  if (body.confirmation !== CONFIRMATION) {
+    return json({ error: "Deletion confirmation is required" }, 400);
   }
 
   const authOptions = { auth: { persistSession: false, autoRefreshToken: false } };
@@ -77,16 +77,8 @@ Deno.serve(async (request) => {
 
   const { data: verified, error: verificationError } = await anon.auth.getUser(token);
   const user = verified.user;
-  if (verificationError || !user?.id || !user.email) {
+  if (verificationError || !user?.id) {
     return json({ error: "Invalid or unsupported account session" }, 401);
-  }
-
-  const { data: reauthenticated, error: reauthError } = await anon.auth.signInWithPassword({
-    email: user.email,
-    password: body.password,
-  });
-  if (reauthError || reauthenticated.user?.id !== user.id || !reauthenticated.session?.access_token) {
-    return json({ error: "Password verification failed" }, 401);
   }
 
   const operationId = crypto.randomUUID();
@@ -107,7 +99,7 @@ Deno.serve(async (request) => {
     if (!begun.ok) throw new Error("Could not begin account deletion");
 
     stage = "revoke_sessions";
-    const { error: signOutError } = await service.auth.admin.signOut(reauthenticated.session.access_token, "global");
+    const { error: signOutError } = await service.auth.admin.signOut(token, "global");
     if (signOutError) throw signOutError;
 
     stage = "delete_storage";

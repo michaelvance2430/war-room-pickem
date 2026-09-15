@@ -48,4 +48,5 @@ supabase/PASTE-ME-all-pending.sql
 
 # Local release verification; no credentials permitted.
 .release-evidence.json
+.review-evidence.json
 __pycache__/

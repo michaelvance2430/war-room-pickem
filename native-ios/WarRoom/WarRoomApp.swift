@@ -8,7 +8,12 @@ struct WarRoomApp: App {
     var body: some Scene {
         WindowGroup {
             #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--dispatch-navigation-preview") {
+            if ProcessInfo.processInfo.arguments.contains("--account-settings-preview") {
+                Text("Account access preview")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accountSettingsAccess()
+                    .environmentObject(auth)
+            } else if ProcessInfo.processInfo.arguments.contains("--dispatch-navigation-preview") {
                 NavigationStack {
                     NavigationLink("Open Dispatch") {
                         GazetteView(previewSport: ProcessInfo.processInfo.arguments.contains("--dispatch-nfl") ? "nfl" : "cfb")

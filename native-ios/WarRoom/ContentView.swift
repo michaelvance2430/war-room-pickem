@@ -125,6 +125,7 @@ private struct MembershipGateView: View {
                 }
             }
         }
+        .accountSettingsAccess()
         .task(id: refreshKey) { await loadMemberships() }
     }
 
@@ -186,7 +187,7 @@ private struct RookieMusterShell: View {
                             NavigationLink {
                                 SafetyAndSupportView()
                             } label: {
-                                Label("Privacy & Safety", systemImage: "hand.raised.fill")
+                                Label("Account Settings · Delete Account", systemImage: "person.crop.circle")
                             }
                             Button(role: .destructive) { auth.signOut() } label: {
                                 Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
@@ -7432,7 +7433,7 @@ struct YouView: View {
                             dossierRow("Rules of Engagement", "How this beautiful mess scores", "book.closed.fill", .yellow)
                         }.buttonStyle(.plain)
                         NavigationLink { SafetyAndSupportView() } label: {
-                            dossierRow("Privacy & Safety", "Policies, support and account controls", "hand.raised.fill", .green)
+                            dossierRow("Account Settings", "Delete account, privacy and support", "person.crop.circle", .green)
                         }.buttonStyle(.plain)
 
                         if !leagues.isEmpty {

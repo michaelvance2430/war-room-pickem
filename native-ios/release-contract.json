@@ -16,8 +16,10 @@
   },
   "functions": {
     "cfb-polls": {"minimum_version": 8, "source": "supabase/functions/cfb-polls/index.ts"},
+    "delete-account": {"minimum_version": 8, "source": "supabase/functions/delete-account/index.ts"},
     "autonomous-football-results": {"minimum_version": 13, "source": "supabase/functions/autonomous-football-results/index.ts"}
   },
   "migrations": ["cfb_poll_submit_to_unlock", "build32_thirty_game_cards"],
-  "checks": ["poll_handler", "native_tests", "release_metadata", "release_gate_tests", "live_poll_access", "live_poll_member_confirmation"]
+  "checks": ["poll_handler", "native_tests", "account_deletion_handler", "account_deletion_ipad_ui", "release_metadata", "release_gate_tests", "live_poll_access", "live_poll_member_confirmation"],
+  "review_checks": ["physical_device_deletion_recording", "review_notes_recording_attached", "commissioner_deletion_resolved"]
 }

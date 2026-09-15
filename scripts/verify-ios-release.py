@@ -55,6 +55,7 @@ def main():
     parser.add_argument('--fingerprint', action='store_true')
     parser.add_argument('--archive-phase', action='store_true')
     parser.add_argument('--verify-archive', type=Path)
+    parser.add_argument('--verify-review', action='store_true')
     args = parser.parse_args()
     if args.archive_phase and os.environ.get('ACTION') != 'install':
         return
@@ -81,6 +82,11 @@ def main():
     validate(contract, evidence, fingerprint, now)
     receipt = dict(build=contract['build'], version=contract['version'], commit=git('rev-parse', 'HEAD'),
                    source_sha256=fingerprint, evidence=evidence)
+    if args.verify_review:
+        if not args.verify_archive:
+            raise ValueError('Review verification requires the exact signed archive')
+        review = json.loads((ROOT / '.review-evidence.json').read_text())
+        validate_review(contract, review, receipt)
     if args.verify_archive:
         app = args.verify_archive / 'Products/Applications/WarRoom.app'
         info = plistlib.loads((app / 'Info.plist').read_bytes())
@@ -95,6 +101,19 @@ def main():
         app.mkdir(parents=True, exist_ok=True)
         (app / 'ReleaseProvenance.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print('PASS: release source, identity, live dependencies, checks and archive provenance')
+
+
+def validate_review(contract, review, receipt):
+    if review.get('source_sha256') != receipt['source_sha256'] or review.get('build') != receipt['build']:
+        raise ValueError('Review evidence belongs to another build/source')
+    for name in contract.get('review_checks', []):
+        if review.get('checks', {}).get(name) != 'passed':
+            raise ValueError('Review blocked: ' + name)
+    recording = Path(review['recording_path'])
+    if recording.suffix.lower() not in ('.mov', '.mp4') or not recording.is_file():
+        raise ValueError('Physical-device recording file missing')
+    if digest(recording.read_bytes()) != review.get('recording_sha256'):
+        raise ValueError('Physical-device recording differs from verified evidence')
 
 
 if __name__ == '__main__':
