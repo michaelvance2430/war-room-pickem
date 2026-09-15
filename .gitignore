@@ -45,3 +45,7 @@ supabase/PASTE-ME-all-pending.sql
 
 .tmp-sim/
 
+
+# Local release verification; no credentials permitted.
+.release-evidence.json
+__pycache__/
