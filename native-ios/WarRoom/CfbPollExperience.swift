@@ -34,6 +34,10 @@ struct CfbPollLiveContext: Equatable {
 enum CfbMemberPollEngine {
     static let officialVoterMinimum = 4
 
+    static func canReveal(isLive: Bool, serverRevealed: Bool?, previewBallotFiled: Bool) -> Bool {
+        isLive ? serverRevealed == true : previewBallotFiled
+    }
+
     static func standings(ballots: [CfbMemberBallot]) -> [CfbMemberPollRow] {
         let valid = ballots.filter(\.isValid)
         var points: [String: Int] = [:]
@@ -128,6 +132,7 @@ struct CfbPollsPreviewView: View {
     @State private var ballotFiled = false
     @State private var revealBallots = false
     @State private var liveSnapshot: CfbPollSnapshot?
+    @State private var snapshotContext: CfbPollLiveContext?
     @State private var liveError: String?
     @State private var liveLoading = false
 
@@ -144,7 +149,7 @@ struct CfbPollsPreviewView: View {
                 ScrollView {
                     tabContent(embeddedTab)
                     .padding(.horizontal, 15).padding(.vertical, 14).padding(.bottom, 28)
-                }
+                }.refreshable { await loadLiveSnapshot() }
             } else {
                 VStack(spacing: 0) {
                     header
@@ -152,7 +157,7 @@ struct CfbPollsPreviewView: View {
                     ScrollView {
                         tabContent(selectedTab)
                             .padding(.horizontal, 15).padding(.vertical, 14).padding(.bottom, 28)
-                    }
+                    }.refreshable { await loadLiveSnapshot() }
                 }
             }
         }
@@ -214,19 +219,20 @@ struct CfbPollsPreviewView: View {
     }
 
     private var memberBoard: some View {
-        let results = liveSnapshot?.memberResults ?? CfbMemberPollEngine.standings(ballots: Self.ballots)
+        let results = liveSnapshot?.memberResults ?? (liveContext == nil ? CfbMemberPollEngine.standings(ballots: Self.ballots) : [])
+        let unlocked = CfbMemberPollEngine.canReveal(isLive: liveContext != nil, serverRevealed: liveSnapshot?.revealed, previewBallotFiled: ballotFiled)
         return VStack(spacing: 12) {
             pollHero(kicker: "YOUR ROOM · YOUR PLAYOFF FIELD", title: "MEMBERS’ TOP 12", detail: "Rank the room’s 12-team playoff field. It becomes the season-long argument heading into the postseason—zero standings points and zero Cheevos.", color: .green)
             HStack(spacing: 9) {
-                pollStatus(value: liveSnapshot.map { "\($0.filedCount)" } ?? "6/8", label: "BALLOTS FILED", color: .green)
-                pollStatus(value: liveSnapshot.map { $0.official ? "OFFICIAL" : "BUILDING" } ?? "OFFICIAL", label: "4 REQUIRED", color: .yellow)
-                pollStatus(value: ballotFiled ? "UNLOCKED" : "SUBMIT FIRST", label: "MEMBERS’ VOTES", color: .red)
+                pollStatus(value: liveSnapshot.map { "\($0.filedCount)" } ?? (liveContext == nil ? "6/8" : "—"), label: "BALLOTS FILED", color: .green)
+                pollStatus(value: liveSnapshot.map { $0.official ? "OFFICIAL" : "BUILDING" } ?? (liveContext == nil ? "OFFICIAL" : "LOADING"), label: "OFFICIAL AT 4", color: .yellow)
+                pollStatus(value: unlocked ? "UNLOCKED" : "SUBMIT FIRST", label: "MEMBERS’ VOTES", color: .red)
             }
-            if liveContext != nil ? liveSnapshot?.revealed != true : !ballotFiled {
+            if !unlocked {
                 Text("Submit your ballot to see the members’ votes.").font(.caption.weight(.black)).foregroundStyle(.yellow).pollPanel(color: .yellow)
             } else {
                 if let snapshot = liveSnapshot, !snapshot.official {
-                    Label("UNOFFICIAL · \(snapshot.filedCount) OF 4 REQUIRED BALLOTS", systemImage: "exclamationmark.triangle.fill")
+                    Label("PRELIMINARY · \(snapshot.filedCount) BALLOTS · OFFICIAL AT 4", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.weight(.black)).foregroundStyle(.orange).pollPanel(color: .orange)
                 }
                 VStack(spacing: 0) {
@@ -383,7 +389,7 @@ struct CfbPollsPreviewView: View {
     }
 
     private var displayTeams: [CfbPollTeam] {
-        guard let liveSnapshot else { return Self.teams }
+        guard let liveSnapshot else { return liveContext == nil ? Self.teams : [] }
         return liveSnapshot.rankings.map {
             CfbPollTeam(id: $0.id, name: $0.market.isEmpty ? $0.name : $0.market, record: liveSnapshot.pollWeek == 1 ? "PRESEASON" : "AP WEEK \(liveSnapshot.pollWeek)", apRank: $0.rank, previousAPRank: nil, firstPlaceVotes: $0.firstPlaceVotes)
         }
@@ -391,14 +397,26 @@ struct CfbPollsPreviewView: View {
 
     @MainActor private func loadLiveSnapshot() async {
         guard let liveContext else { return }
+        let changedContext = snapshotContext != liveContext
+        if changedContext {
+            liveSnapshot = nil
+            ballot = []
+            ballotFiled = false
+            revealBallots = false
+            snapshotContext = liveContext
+        }
         liveLoading = true
         liveError = nil
         do {
             let snapshot = try await SupabaseAPI.cfbPolls(token: liveContext.token, leagueId: liveContext.leagueID, week: liveContext.week)
+            guard !Task.isCancelled else { return }
             liveSnapshot = snapshot
-            ballot = snapshot.ownBallot
+            if changedContext || !snapshot.ownBallot.isEmpty { ballot = snapshot.ownBallot }
             ballotFiled = snapshot.ownBallot.count == 12
-        } catch { liveError = error.localizedDescription }
+        } catch {
+            guard !Task.isCancelled else { return }
+            liveError = error.localizedDescription
+        }
         liveLoading = false
     }
 

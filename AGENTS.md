@@ -1,5 +1,9 @@
 # War Room — agent engineering rules
 
+## Native iOS releases
+
+Follow `native-ios/RELEASE-PROCESS.md` for every archive and upload. Maintain the release contract's required changes, held changes and live dependencies. Never disable the Xcode release gate or fabricate passing evidence to obtain an archive. Verify the signed archive's embedded provenance against the tested source before uploading. A local change, server deployment, archive, upload, review submission and public release are separate states and must be reported separately.
+
 ## Source control (mandatory)
 
 **No task is considered complete until it exists on `origin/main`.**

@@ -2,6 +2,17 @@ import Testing
 @testable import WarRoom
 
 struct CfbMemberPollTests {
+    @Test func livePollRequiresConfirmedServerUnlockEvenIfLocalBallotExists() {
+        #expect(!CfbMemberPollEngine.canReveal(isLive: true, serverRevealed: nil, previewBallotFiled: true))
+        #expect(!CfbMemberPollEngine.canReveal(isLive: true, serverRevealed: false, previewBallotFiled: true))
+        #expect(CfbMemberPollEngine.canReveal(isLive: true, serverRevealed: true, previewBallotFiled: false))
+    }
+
+    @Test func previewPollOnlyUnlocksAfterPreviewSubmission() {
+        #expect(!CfbMemberPollEngine.canReveal(isLive: false, serverRevealed: nil, previewBallotFiled: false))
+        #expect(CfbMemberPollEngine.canReveal(isLive: false, serverRevealed: nil, previewBallotFiled: true))
+    }
+
     @Test func ballotRequiresTwelveUniqueTeams() {
         #expect(CfbMemberBallot(voterID: "a", rankedTeamIDs: Array(repeating: "OSU", count: 12)).isValid == false)
         #expect(CfbMemberBallot(voterID: "a", rankedTeamIDs: (1...12).map(String.init)).isValid)
