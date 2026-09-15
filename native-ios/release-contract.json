@@ -12,7 +12,8 @@
     "Dispatch touch handling": "2a7dd0e",
     "Locker Room replies and photos": "7a465dd",
     "Password visibility": "ed97488",
-    "Build 34 conversations, read alerts and owner deletion": "5d3c1b8"
+    "Build 34 conversations, read alerts and owner deletion": "5d3c1b8",
+    "Interactive simulator and live Top 12 refresh": "c272e36"
   },
   "functions": {
     "cfb-polls": {
