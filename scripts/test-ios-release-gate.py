@@ -83,6 +83,20 @@ class ReleaseGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'another build'):
             gate.validate_review(self.contract, review, receipt)
 
+    def test_refreshing_live_evidence_keeps_same_signed_binary_valid(self):
+        identity = dict(build='33', version='3.5', commit='same-commit', source_sha256='same-source')
+        archived = dict(identity, evidence=dict(source_sha256='same-source', verified_at='yesterday'))
+        current = dict(identity, evidence=dict(source_sha256='same-source', verified_at='today'))
+        gate.validate_archive_receipt(archived, current)
+
+    def test_another_archives_source_or_commit_is_rejected(self):
+        current = dict(build='33', version='3.5', commit='right-commit', source_sha256='right-source')
+        for field in ('build', 'version', 'commit', 'source_sha256'):
+            archived = dict(current, evidence=dict(source_sha256='right-source'))
+            archived[field] = 'wrong'
+            with self.assertRaisesRegex(ValueError, field):
+                gate.validate_archive_receipt(archived, current)
+
 
 if __name__ == '__main__':
     unittest.main()
