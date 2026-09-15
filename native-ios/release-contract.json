@@ -4,6 +4,7 @@
   "bundle_id": "com.warroompicks.WarRoom",
   "project_id": "dorhjepugsjpmnuzdzck",
   "required_commits": {
+    "Account deletion access and confirmation": "f62c707",
     "Top 12 submission unlock": "6abf7a5",
     "30-game cards and NFL fallback": "072b07b",
     "Slate-sized props": "06e6a2a",
