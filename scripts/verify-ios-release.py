@@ -94,13 +94,22 @@ def main():
                 contract['build'], contract['version'], contract['bundle_id']):
             raise ValueError('Archive identity differs from release contract')
         archived = json.loads((app / 'ReleaseProvenance.json').read_text())
-        if archived != receipt:
-            raise ValueError('Archive does not contain the currently verified release receipt')
+        validate_archive_receipt(archived, receipt)
     elif args.archive_phase:
         app = Path(os.environ['TARGET_BUILD_DIR']) / os.environ['CONTENTS_FOLDER_PATH']
         app.mkdir(parents=True, exist_ok=True)
         (app / 'ReleaseProvenance.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print('PASS: release source, identity, live dependencies, checks and archive provenance')
+
+
+def validate_archive_receipt(archived, current):
+    # The signed receipt is historical. Refreshing live verification must not
+    # require rebuilding an unchanged binary merely to replace its timestamp.
+    for field in ('build', 'version', 'commit', 'source_sha256'):
+        if archived.get(field) != current.get(field):
+            raise ValueError('Archive does not match the currently verified release: ' + field)
+    if archived.get('evidence', {}).get('source_sha256') != current['source_sha256']:
+        raise ValueError('Archived evidence does not match the release source')
 
 
 def validate_review(contract, review, receipt):
