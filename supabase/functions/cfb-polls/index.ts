@@ -34,7 +34,7 @@ const aggregate = (ballots: Ballot[]) => {
     });
   }
   return [...points.keys()].sort((a, b) => {
-    const primary = (points.get(b)! - points.get(a)!) || (firsts.get(b)! - firsts.get(a)!);
+    const primary = (points.get(b)! - points.get(a)!) || ((firsts.get(b) ?? 0) - (firsts.get(a) ?? 0));
     if (primary) return primary;
     for (let position = 1; position < 12; position += 1) {
       const positionDifference = (positionVotes.get(b)?.[position] || 0) - (positionVotes.get(a)?.[position] || 0);

@@ -2,6 +2,21 @@ import Testing
 @testable import WarRoom
 
 struct CfbMemberPollTests {
+    @Test func totalPointsCanOutrankMoreFirstPlaceVotesAndNewBallotChangesLeader() {
+        let shared = ["TEX", "UGA", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+        let fourth = ["UGA", "A", "B", "C", "D", "TEX", "E", "F", "G", "H", "I", "J"]
+        let ballots = (1...3).map { CfbMemberBallot(voterID: "\($0)", rankedTeamIDs: shared) }
+            + [CfbMemberBallot(voterID: "4", rankedTeamIDs: fourth)]
+        let rows = CfbMemberPollEngine.standings(ballots: ballots)
+        #expect(rows.first?.id == "UGA")
+        #expect(rows.first?.points == 45)
+        #expect(rows.first?.firstPlaceVotes == 1)
+        #expect(rows.first(where: { $0.id == "TEX" })?.points == 43)
+        #expect(rows.first(where: { $0.id == "TEX" })?.firstPlaceVotes == 3)
+        let fifth = ["TEX", "A", "B", "C", "D", "UGA", "E", "F", "G", "H", "I", "J"]
+        #expect(CfbMemberPollEngine.standings(ballots: ballots + [CfbMemberBallot(voterID: "5", rankedTeamIDs: fifth)]).first?.id == "TEX")
+    }
+
     @Test func livePollRequiresConfirmedServerUnlockEvenIfLocalBallotExists() {
         #expect(!CfbMemberPollEngine.canReveal(isLive: true, serverRevealed: nil, previewBallotFiled: true))
         #expect(!CfbMemberPollEngine.canReveal(isLive: true, serverRevealed: false, previewBallotFiled: true))

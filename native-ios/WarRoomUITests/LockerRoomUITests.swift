@@ -1,6 +1,27 @@
 import XCTest
 
 final class LockerRoomUITests: XCTestCase {
+    @MainActor func testPreviewReplySendsAndReactionsToggleLocally() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--locker-preview"]
+        app.launch()
+        let reply = app.buttons["Reply to Player"].firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        app.buttons["Add 🔥 reaction"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Remove 🔥 reaction"].firstMatch.waitForExistence(timeout: 3))
+        app.buttons["Remove 🔥 reaction"].firstMatch.tap()
+        reply.tap()
+        let composer = app.descendants(matching: .any).matching(identifier: "locker-composer").firstMatch
+        composer.tap()
+        composer.typeText("Testing a local reply")
+        let send = app.buttons["Send post"]
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        XCTAssertTrue(app.staticTexts["Testing a local reply"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["Reply to Player"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["Cancel reply"].exists)
+    }
+
     @MainActor func testNewTrafficDoesNotInterruptReadingEarlierMessages() {
         let app = XCUIApplication()
         app.launchArguments = ["--locker-preview", "--locker-scroll-preview"]

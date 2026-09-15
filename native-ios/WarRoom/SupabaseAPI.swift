@@ -1123,7 +1123,7 @@ struct LockerMessage: Decodable, Identifiable, Sendable {
     let body: String
     let createdAt: String
     let profiles: Profile?
-    let lockerMessageReactions: [LockerReaction]
+    var lockerMessageReactions: [LockerReaction]
 
     var replyToId: UUID? = nil
     var imagePath: String? = nil

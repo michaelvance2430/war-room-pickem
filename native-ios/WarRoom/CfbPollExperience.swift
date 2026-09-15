@@ -125,6 +125,8 @@ struct CfbPicksContainer<CardContent: View>: View {
 }
 
 struct CfbPollsPreviewView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var screenVisible = false
     @State private var selectedTab: CfbPollPreviewTab
     private let embeddedTab: CfbPollPreviewTab?
     private let liveContext: CfbPollLiveContext?
@@ -163,6 +165,15 @@ struct CfbPollsPreviewView: View {
         }
         .preferredColorScheme(.dark)
         .task(id: liveContext) { await loadLiveSnapshot() }
+        .onAppear { screenVisible = true }
+        .onDisappear { screenVisible = false }
+        .task(id: screenVisible && scenePhase == .active ? liveContext : nil) {
+            guard screenVisible, scenePhase == .active, liveContext != nil else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                if !liveLoading { await loadLiveSnapshot() }
+            }
+        }
     }
 
     @ViewBuilder private func tabContent(_ tab: CfbPollPreviewTab) -> some View {
@@ -228,6 +239,8 @@ struct CfbPollsPreviewView: View {
                 pollStatus(value: liveSnapshot.map { $0.official ? "OFFICIAL" : "BUILDING" } ?? (liveContext == nil ? "OFFICIAL" : "LOADING"), label: "OFFICIAL AT 4", color: .yellow)
                 pollStatus(value: unlocked ? "UNLOCKED" : "SUBMIT FIRST", label: "MEMBERS’ VOTES", color: .red)
             }
+            Text("Ranked by total ballot points: 12 for first place, 11 for second, down to 1 for twelfth. First-place votes break a points tie. Updates automatically while this screen is open.")
+                .font(.caption).foregroundStyle(.secondary)
             if !unlocked {
                 Text("Submit your ballot to see the members’ votes.").font(.caption.weight(.black)).foregroundStyle(.yellow).pollPanel(color: .yellow)
             } else {
@@ -397,7 +410,7 @@ struct CfbPollsPreviewView: View {
 
     @MainActor private func loadLiveSnapshot() async {
         guard let liveContext else { return }
-        let changedContext = snapshotContext != liveContext
+        let changedContext = snapshotContext?.leagueID != liveContext.leagueID || snapshotContext?.week != liveContext.week
         if changedContext {
             liveSnapshot = nil
             ballot = []
@@ -406,6 +419,7 @@ struct CfbPollsPreviewView: View {
             snapshotContext = liveContext
         }
         liveLoading = true
+        defer { liveLoading = false }
         liveError = nil
         do {
             let snapshot = try await SupabaseAPI.cfbPolls(token: liveContext.token, leagueId: liveContext.leagueID, week: liveContext.week)

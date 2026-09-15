@@ -16,7 +16,7 @@
   },
   "functions": {
     "cfb-polls": {
-      "minimum_version": 8,
+      "minimum_version": 9,
       "source": "supabase/functions/cfb-polls/index.ts"
     },
     "delete-account": {
@@ -47,7 +47,8 @@
     "locker_database",
     "locker_ui",
     "unread_traffic",
-    "owner_deletion_database"
+    "owner_deletion_database",
+    "poll_ranking_regression"
   ],
   "review_checks": [
     "physical_device_deletion_recording",

@@ -6915,6 +6915,17 @@ private struct ProfileShrineBackdrop: View {
 
 struct LockerRoomView: View {
     private static let bottomAnchor = "locker-room-bottom"
+    private static let previewUserID = UUID(uuidString: "20000000-0000-0000-0000-000000000034")!
+    private static let previewLeagueID = UUID(uuidString: "10000000-0000-0000-0000-000000000034")!
+    private var isPreview: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--locker-preview")
+        #else
+        false
+        #endif
+    }
+    private var currentUserID: UUID? { isPreview ? Self.previewUserID : auth.user?.id }
+    @State private var previewPhotos: [UUID: Data] = [:]
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -7022,7 +7033,7 @@ struct LockerRoomView: View {
                             }
                         }
                         .onChange(of: visibleMessages.last?.id) { _, _ in
-                            if isAtBottom || visibleMessages.last?.userId == auth.user?.id {
+                            if isAtBottom || visibleMessages.last?.userId == currentUserID {
                                 proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
                                 markRead()
                             } else { hasNewMessages = true }
@@ -7108,7 +7119,7 @@ struct LockerRoomView: View {
     private func messageRow(_ message: LockerMessage, proxy: ScrollViewProxy) -> some View {
         LockerBubble(
             message: message,
-            currentUserId: auth.user?.id,
+            currentUserId: currentUserID,
             sportId: league?.leagues.sportId ?? leagueOverride?.leagues.sportId ?? "cfb",
             trophy: latestTrophyByUser[message.userId],
             reactingTo: reactingTo,
@@ -7120,7 +7131,8 @@ struct LockerRoomView: View {
             onBlock: {
                 safety.block(message.userId)
                 reportNotice = "\(message.authorName) is blocked. Their Locker Room messages are now hidden on this device."
-            }
+            },
+            previewPhoto: previewPhotos[message.id]
         )
         .id(message.id)
         .contextMenu {
@@ -7177,6 +7189,7 @@ struct LockerRoomView: View {
                 .accessibilityLabel("Attach photo from your phone")
                 .disabled(preparingPhoto)
                 TextField("Deliver a questionable take…", text: $draft, axis: .vertical)
+                    .accessibilityIdentifier("locker-composer")
                     .focused($composerFocused)
                     .lineLimit(1...4)
                     .padding(.horizontal, 14).padding(.vertical, 11)
@@ -7192,7 +7205,8 @@ struct LockerRoomView: View {
                     else { Image(systemName: "arrow.up").fontWeight(.black).frame(width: 42, height: 42) }
                 }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.circle).tint(.red)
-                .disabled((cleanDraft.isEmpty && photoData == nil) || sending || preparingPhoto || league == nil)
+                .accessibilityLabel("Send post")
+                .disabled((cleanDraft.isEmpty && photoData == nil) || sending || preparingPhoto || (league == nil && !isPreview))
             }
             HStack {
                 Text(cleanDraft.isEmpty ? "Receipts last longer than courage." : "\(LockerTextPolicy.length(draft))/280")
@@ -7279,6 +7293,24 @@ struct LockerRoomView: View {
     }
 
     private func send() async {
+        #if DEBUG
+        if isPreview {
+            guard !preparingPhoto, !cleanDraft.isEmpty || photoData != nil else { return }
+            let text = cleanDraft.isEmpty ? "Photo" : cleanDraft
+            guard LockerContentSafety.violation(in: text) == nil else {
+                errorMessage = "That message violates the Locker Room safety rules and was not posted."
+                return
+            }
+            let id = draftID
+            if let photoData { previewPhotos[id] = photoData }
+            messages.append(LockerMessage(id: id, leagueId: Self.previewLeagueID, userId: Self.previewUserID,
+                body: text, createdAt: ISO8601DateFormatter().string(from: Date()), profiles: nil,
+                lockerMessageReactions: [], replyToId: replyingTo?.id))
+            draft = ""; draftID = UUID(); replyingTo = nil
+            photoData = nil; pickedPhoto = nil; uploadedPhotoPath = nil; errorMessage = nil
+            return
+        }
+        #endif
         guard let token = auth.token, let user = auth.user, let league else { return }
         guard !sending, !preparingPhoto, !cleanDraft.isEmpty || photoData != nil else { return }
         let text = cleanDraft.isEmpty ? "Photo" : cleanDraft
@@ -7336,6 +7368,16 @@ struct LockerRoomView: View {
     }
 
     private func react(to message: LockerMessage, emoji: String) async {
+        #if DEBUG
+        if isPreview, let index = messages.firstIndex(where: { $0.id == message.id }) {
+            if let reaction = messages[index].lockerMessageReactions.firstIndex(where: { $0.userId == Self.previewUserID && $0.emoji == emoji }) {
+                messages[index].lockerMessageReactions.remove(at: reaction)
+            } else {
+                messages[index].lockerMessageReactions.append(LockerReaction(id: UUID(), userId: Self.previewUserID, emoji: emoji))
+            }
+            return
+        }
+        #endif
         guard let token = auth.token, let user = auth.user, let league else { return }
         let key = "\(message.id)-\(emoji)"
         guard reactingTo != key else { return }
@@ -7370,6 +7412,7 @@ private struct LockerBubble: View {
     let onReaction: (String) -> Void
     let onReport: () -> Void
     let onBlock: () -> Void
+    var previewPhoto: Data? = nil
     @State private var showingTrophy = false
 
     @State private var showingEmojiPicker = false
@@ -7428,7 +7471,10 @@ private struct LockerBubble: View {
                     .buttonStyle(.plain).foregroundStyle(.secondary)
                     .disabled(replyParent == nil)
                 }
-                if let path = message.photoPath { LockerPhotoView(path: path) }
+                if let previewPhoto, let image = UIImage(data: previewPhoto) {
+                    Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 300)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else if let path = message.photoPath { LockerPhotoView(path: path) }
                 if !message.displayBody.isEmpty {
                     Text(message.displayBody)
                         .font(.body.weight(.medium)).textSelection(.enabled)
