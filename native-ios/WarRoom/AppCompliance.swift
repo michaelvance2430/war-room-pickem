@@ -123,7 +123,7 @@ struct SafetyAndSupportView: View {
     var body: some View {
         List {
             Section("Account") {
-                Text("Deleting your account permanently removes your login and personal profile information. Completed league results remain as anonymized historical records so past standings do not change.")
+                Text("Deleting your account permanently removes your login and personal profile information. Completed league results remain as anonymized historical records so past standings do not change. If you own a league, ownership passes to another active member, prioritizing a co-commissioner. Leagues with no other active members are archived.")
                 if let deletionError {
                     Text(deletionError).foregroundStyle(.red)
                 }
@@ -165,7 +165,6 @@ struct SafetyAndSupportView: View {
 
     private func deleteAccount() async {
         deleting = true
-        deletionError = nil
         deletionError = nil
         do {
             try await auth.deleteAccount()

@@ -4079,6 +4079,12 @@ private struct FieldhouseLeagueSwitcher: View {
             .navigationTitle("Switch League")
             .navigationBarTitleDisplayMode(.inline)
             .task { await loadMemberships() }
+            .onReceive(NotificationCenter.default.publisher(for: .lockerReadChanged)) { event in
+                if let id = event.object as? UUID, let index = attention.firstIndex(where: { $0.id == id }) { attention[index].unreadLocker = 0 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .announcementsReadChanged)) { event in
+                if let id = event.object as? UUID, let index = attention.firstIndex(where: { $0.id == id }) { attention[index].unreadAnnouncements = 0 }
+            }
         }
         .preferredColorScheme(.dark)
     }

@@ -2,8 +2,8 @@ import SwiftUI
 
 struct LeagueAttention: Identifiable, Sendable {
     let membership: LeagueMembership
-    let unreadLocker: Int
-    let unreadAnnouncements: Int
+    var unreadLocker: Int
+    var unreadAnnouncements: Int
     let playerTasks: [String]
     let commissionerTasks: [String]
     let dataIsCurrent: Bool
@@ -165,20 +165,33 @@ enum LeagueAttentionService {
     }
 }
 
-enum LeagueAttentionStore {
-    nonisolated private static func lockerKey(_ leagueId: UUID) -> String { "warroom-locker-seen-\(leagueId.uuidString.lowercased())" }
+extension Notification.Name {
+    static let announcementsReadChanged = Notification.Name("warroom.announcements.read-changed")
+    static let lockerReadChanged = Notification.Name("warroom.locker.read-changed")
+}
 
-    nonisolated static func unreadLockerMessages(_ messages: [LockerMessage], leagueId: UUID, userId: UUID) -> Int {
-        guard let lastSeen = UserDefaults.standard.string(forKey: lockerKey(leagueId)),
-              let lastDate = ISO8601DateFormatter().date(from: lastSeen) else {
-            return messages.filter { $0.userId != userId }.count
-        }
-        return messages.filter { $0.userId != userId && (ISO8601DateFormatter().date(from: $0.createdAt) ?? .distantPast) > lastDate }.count
+enum LeagueAttentionStore {
+    nonisolated static func messageDate(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
     }
 
-    static func markLockerRead(leagueId: UUID, messages: [LockerMessage]) {
-        let newest = messages.compactMap { ISO8601DateFormatter().date(from: $0.createdAt) }.max() ?? Date()
-        UserDefaults.standard.set(ISO8601DateFormatter().string(from: newest), forKey: lockerKey(leagueId))
+    nonisolated private static func lockerKey(_ leagueId: UUID, userId: UUID) -> String { "warroom-locker-seen-\(userId.uuidString.lowercased())-\(leagueId.uuidString.lowercased())" }
+
+    nonisolated static func unreadLockerMessages(_ messages: [LockerMessage], leagueId: UUID, userId: UUID) -> Int {
+        guard let lastSeen = UserDefaults.standard.object(forKey: lockerKey(leagueId, userId: userId)) as? Double else {
+            return messages.filter { $0.userId != userId }.count
+        }
+        return messages.filter { $0.userId != userId && (messageDate($0.createdAt) ?? .distantPast) > Date(timeIntervalSince1970: lastSeen) }.count
+    }
+
+    static func markLockerRead(leagueId: UUID, userId: UUID, messages: [LockerMessage]) {
+        guard let newest = messages.compactMap({ messageDate($0.createdAt) }).max() else { return }
+        let key = lockerKey(leagueId, userId: userId)
+        if let previous = UserDefaults.standard.object(forKey: key) as? Double, previous >= newest.timeIntervalSince1970 { return }
+        UserDefaults.standard.set(newest.timeIntervalSince1970, forKey: key)
+        NotificationCenter.default.post(name: .lockerReadChanged, object: leagueId)
     }
 }
 
@@ -259,6 +272,12 @@ struct LeagueCommandCenterView: View {
             }
         }
         .navigationTitle("Your Leagues").navigationBarTitleDisplayMode(.inline).task { await loadAttention() }
+        .onReceive(NotificationCenter.default.publisher(for: .lockerReadChanged)) { event in
+            if let id = event.object as? UUID, let index = attention.firstIndex(where: { $0.id == id }) { attention[index].unreadLocker = 0 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .announcementsReadChanged)) { event in
+            if let id = event.object as? UUID, let index = attention.firstIndex(where: { $0.id == id }) { attention[index].unreadAnnouncements = 0 }
+        }
     }
 
     private func leagueCard(_ item: LeagueAttention) -> some View {

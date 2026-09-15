@@ -81,7 +81,7 @@ Deno.serve(async (request) => {
     return json({ error: "Invalid or unsupported account session" }, 401);
   }
 
-  const operationId = crypto.randomUUID();
+  let operationId = crypto.randomUUID();
   let stage = "begin";
   try {
     const begun = await rpc(service, "begin_account_deletion", {
@@ -97,6 +97,7 @@ Deno.serve(async (request) => {
       }, 409);
     }
     if (!begun.ok) throw new Error("Could not begin account deletion");
+    if (typeof begun.operationId === "string") operationId = begun.operationId;
 
     stage = "revoke_sessions";
     const { error: signOutError } = await service.auth.admin.signOut(token, "global");

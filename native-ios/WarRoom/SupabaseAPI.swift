@@ -1321,7 +1321,7 @@ struct Announcement: Decodable, Identifiable, Sendable {
     let body: String
     let createdAt: String
     let profiles: Profile?
-    let announcementReads: [AnnouncementRead]
+    var announcementReads: [AnnouncementRead]
 
     nonisolated var authorName: String { profiles?.displayName ?? "Commissioner" }
     nonisolated var isUnread: Bool { announcementReads.isEmpty }

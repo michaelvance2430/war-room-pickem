@@ -1,6 +1,6 @@
 {
   "version": "3.5",
-  "build": "33",
+  "build": "34",
   "bundle_id": "com.warroompicks.WarRoom",
   "project_id": "dorhjepugsjpmnuzdzck",
   "required_commits": {
@@ -9,18 +9,49 @@
     "30-game cards and NFL fallback": "072b07b",
     "Slate-sized props": "06e6a2a",
     "Confidence tiers and pinned tracker": "09d739e",
-    "Dispatch touch handling": "2a7dd0e"
-  },
-  "excluded_commits": {
+    "Dispatch touch handling": "2a7dd0e",
     "Locker Room replies and photos": "7a465dd",
     "Password visibility": "ed97488"
   },
   "functions": {
-    "cfb-polls": {"minimum_version": 8, "source": "supabase/functions/cfb-polls/index.ts"},
-    "delete-account": {"minimum_version": 8, "source": "supabase/functions/delete-account/index.ts"},
-    "autonomous-football-results": {"minimum_version": 13, "source": "supabase/functions/autonomous-football-results/index.ts"}
+    "cfb-polls": {
+      "minimum_version": 8,
+      "source": "supabase/functions/cfb-polls/index.ts"
+    },
+    "delete-account": {
+      "minimum_version": 9,
+      "source": "supabase/functions/delete-account/index.ts"
+    },
+    "autonomous-football-results": {
+      "minimum_version": 13,
+      "source": "supabase/functions/autonomous-football-results/index.ts"
+    }
   },
-  "migrations": ["cfb_poll_submit_to_unlock", "build32_thirty_game_cards"],
-  "checks": ["poll_handler", "native_tests", "account_deletion_handler", "account_deletion_ipad_ui", "release_metadata", "release_gate_tests", "live_poll_access", "live_poll_member_confirmation"],
-  "review_checks": ["physical_device_deletion_recording", "review_notes_recording_attached", "commissioner_deletion_resolved"]
+  "migrations": [
+    "cfb_poll_submit_to_unlock",
+    "build32_thirty_game_cards",
+    "build34_locker_replies_photos",
+    "build34_owner_deletion_continuity",
+    "build34_locker_mute_guard"
+  ],
+  "checks": [
+    "poll_handler",
+    "native_tests",
+    "account_deletion_handler",
+    "account_deletion_ipad_ui",
+    "release_metadata",
+    "release_gate_tests",
+    "live_poll_access",
+    "live_poll_member_confirmation",
+    "locker_database",
+    "locker_ui",
+    "unread_traffic",
+    "owner_deletion_database"
+  ],
+  "review_checks": [
+    "physical_device_deletion_recording",
+    "review_notes_recording_attached",
+    "commissioner_deletion_resolved"
+  ],
+  "excluded_commits": {}
 }

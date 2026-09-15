@@ -6917,6 +6917,7 @@ struct LockerRoomView: View {
     private static let bottomAnchor = "locker-room-bottom"
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var safety = LockerSafetyStore()
     let leagueOverride: LeagueMembership?
     let onBack: (() -> Void)?
@@ -6929,6 +6930,10 @@ struct LockerRoomView: View {
     @State private var photoData: Data?
     @State private var uploadedPhotoPath: String?
     @State private var preparingPhoto = false
+    @State private var isAtBottom = false
+    @State private var hasNewMessages = false
+    @State private var roomVisible = false
+    @State private var refreshingMessages = false
     @State private var loading = true
     @State private var sending = false
     @State private var reactingTo: String?
@@ -6988,8 +6993,26 @@ struct LockerRoomView: View {
                                 Color.clear
                                     .frame(height: 1)
                                     .id(Self.bottomAnchor)
+                                    .background {
+                                        GeometryReader { geometry in
+                                            Color.clear.preference(key: LockerScrollMeasurements.self,
+                                                value: ["bottom": geometry.frame(in: .named("locker-scroll")).minY])
+                                        }
+                                    }
                             }
                             .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 24)
+                        }
+                        .coordinateSpace(name: "locker-scroll")
+                        .background {
+                            GeometryReader { geometry in
+                                Color.clear.preference(key: LockerScrollMeasurements.self, value: ["height": geometry.size.height])
+                            }
+                        }
+                        .onPreferenceChange(LockerScrollMeasurements.self) { measurements in
+                            guard let bottom = measurements["bottom"], let height = measurements["height"] else { return }
+                            let visible = bottom >= 0 && bottom <= height
+                            isAtBottom = visible
+                            if visible { hasNewMessages = false; markRead() }
                         }
                         .scrollDismissesKeyboard(.interactively)
                         .refreshable { await load() }
@@ -6998,13 +7021,35 @@ struct LockerRoomView: View {
                                 proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
                             }
                         }
-                        .onChange(of: visibleMessages.count) { _, _ in
-                            proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                        .onChange(of: visibleMessages.last?.id) { _, _ in
+                            if isAtBottom || visibleMessages.last?.userId == auth.user?.id {
+                                proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                                markRead()
+                            } else { hasNewMessages = true }
+                        }
+                        .overlay(alignment: .bottom) {
+                            if hasNewMessages {
+                                Button {
+                                    withAnimation { proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+                                    hasNewMessages = false
+                                } label: { Label("New messages", systemImage: "arrow.down") }
+                                .buttonStyle(.borderedProminent).tint(accent).padding(.bottom, 8)
+                            }
                         }
                     }
                 }
             }
             .toolbar {
+                #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("--locker-scroll-preview") {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Simulate message") {
+                            messages.append(LockerMessage(id: UUID(), leagueId: messages.first!.leagueId, userId: UUID(),
+                                body: "New incoming test message", createdAt: "2026-09-14T12:01:00Z", profiles: nil, lockerMessageReactions: []))
+                        }
+                    }
+                }
+                #endif
                 if let onBack {
                     ToolbarItem(placement: .topBarLeading) { RootBackButton(action: onBack) }
                 }
@@ -7022,6 +7067,15 @@ struct LockerRoomView: View {
             }
             .safeAreaInset(edge: .bottom) { composer }
             .task(id: leagueOverride?.leagueId ?? auth.selectedLeagueId) { await load() }
+            .onAppear { roomVisible = true }
+            .onDisappear { roomVisible = false }
+            .task(id: roomVisible && scenePhase == .active) {
+                guard roomVisible, scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                    await refreshMessages()
+                }
+            }
             .task(id: pickedPhoto) { await preparePhoto() }
             .alert("LOCKER ROOM REPORT", isPresented: Binding(get: { reportNotice != nil }, set: { if !$0 { reportNotice = nil } })) {
                 Button("OK") { reportNotice = nil }
@@ -7129,7 +7183,8 @@ struct LockerRoomView: View {
                     .background(.black.opacity(0.92), in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 18, bottomTrailingRadius: 4, topTrailingRadius: 18))
                     .overlay(UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 18, bottomTrailingRadius: 4, topTrailingRadius: 18).stroke(.red.opacity(0.42)))
                     .onChange(of: draft) { _, value in
-                        if value.count > 280 { draft = String(value.prefix(280)) }
+                        let fitted = LockerTextPolicy.fitted(value)
+                        if value != fitted { draft = fitted }
                         errorMessage = nil
                     }
                 Button { Task { await send() } } label: {
@@ -7140,7 +7195,7 @@ struct LockerRoomView: View {
                 .disabled((cleanDraft.isEmpty && photoData == nil) || sending || preparingPhoto || league == nil)
             }
             HStack {
-                Text(cleanDraft.isEmpty ? "Receipts last longer than courage." : "\(draft.count)/280")
+                Text(cleanDraft.isEmpty ? "Receipts last longer than courage." : "\(LockerTextPolicy.length(draft))/280")
                 Spacer()
                 if composerFocused {
                     Button { composerFocused = false } label: {
@@ -7158,12 +7213,37 @@ struct LockerRoomView: View {
         .overlay(alignment: .top) { Rectangle().fill(LinearGradient(colors: [.red, accent], startPoint: .leading, endPoint: .trailing)).frame(height: 2) }
     }
 
+    private func markRead() {
+        guard let league, let userId = auth.user?.id, isAtBottom, roomVisible, scenePhase == .active else { return }
+        LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, userId: userId, messages: messages)
+    }
+
+    private func refreshMessages() async {
+        guard !refreshingMessages, !sending, let league, let token = auth.token else { return }
+        refreshingMessages = true
+        defer { refreshingMessages = false }
+        do {
+            let fresh = try await SupabaseAPI.lockerMessages(token: token, leagueId: league.leagueId)
+            guard !Task.isCancelled, self.league?.leagueId == league.leagueId else { return }
+            messages = fresh
+            markRead()
+        } catch {
+            // Preserve the conversation and draft during a brief connection interruption.
+        }
+    }
+
     private func load() async {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--locker-preview") {
             messages = [LockerMessage(id: UUID(uuidString: "30000000-0000-0000-0000-000000000001")!,
                                       leagueId: UUID(), userId: UUID(), body: "Who has the best picks this week?",
                                       createdAt: "2026-09-14T12:00:00Z", profiles: nil, lockerMessageReactions: [])]
+            if ProcessInfo.processInfo.arguments.contains("--locker-scroll-preview") {
+                messages = (1...30).map { number in
+                    LockerMessage(id: UUID(), leagueId: UUID(), userId: UUID(), body: "Earlier conversation message \(number)",
+                        createdAt: "2026-09-14T12:00:00Z", profiles: nil, lockerMessageReactions: [])
+                }
+            }
             loading = false
             return
         }
@@ -7187,7 +7267,7 @@ struct LockerRoomView: View {
             async let loadedTrophies = SupabaseAPI.leagueTrophies(token: token, leagueId: active.leagueId)
             async let loadedStandings = SupabaseAPI.standings(token: token, leagueId: active.leagueId)
             messages = try await loadedMessages
-            LeagueAttentionStore.markLockerRead(leagueId: active.leagueId, messages: messages)
+            markRead()
             let trophies = (try? await loadedTrophies) ?? []
             let standings = (try? await loadedStandings) ?? []
             latestTrophyByUser = resolvedTrophyMap(live: trophies, standings: standings)
@@ -7217,7 +7297,7 @@ struct LockerRoomView: View {
             photoData = nil; pickedPhoto = nil; uploadedPhotoPath = nil
             do {
                 messages = try await SupabaseAPI.lockerMessages(token: token, leagueId: league.leagueId)
-                LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, messages: messages)
+                LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, userId: user.id, messages: messages)
                 errorMessage = nil
             } catch {
                 errorMessage = "Your post was saved. Pull down to refresh the room."
@@ -7292,7 +7372,8 @@ private struct LockerBubble: View {
     let onBlock: () -> Void
     @State private var showingTrophy = false
 
-    private let emojis = ["😂", "🔥", "💀", "🤡"]
+    @State private var showingEmojiPicker = false
+    private var emojis: [String] { LockerTextPolicy.reactions(existing: message.lockerMessageReactions.map(\.emoji)) }
     private var isMine: Bool { message.userId == currentUserId }
     private var identity: SportIdentity { SportIdentity(sportId) }
     private var isNFL: Bool { identity.isNFL }
@@ -7358,7 +7439,7 @@ private struct LockerBubble: View {
                         .font(.caption.weight(.bold)).frame(minHeight: 32)
                 }.buttonStyle(.plain).foregroundStyle(mineAccent)
                     .accessibilityLabel("Reply to \(message.authorName)")
-                HStack(spacing: 5) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 52), spacing: 5)], alignment: .leading, spacing: 7) {
                     ForEach(emojis, id: \.self) { emoji in
                         let reactions = message.lockerMessageReactions.filter { $0.emoji == emoji }
                         let selected = reactions.contains { $0.userId == currentUserId }
@@ -7375,6 +7456,9 @@ private struct LockerBubble: View {
                         .disabled(reactingTo == "\(message.id)-\(emoji)")
                         .accessibilityLabel(selected ? "Remove \(emoji) reaction" : "Add \(emoji) reaction")
                     }
+                    Button { showingEmojiPicker = true } label: {
+                        Image(systemName: "face.smiling").overlay(alignment: .bottomTrailing) { Image(systemName: "plus.circle.fill").font(.caption2) }.frame(minWidth: 44, minHeight: 44)
+                    }.buttonStyle(.plain).accessibilityLabel("Choose another emoji reaction")
                 }
             }
             .padding(13)
@@ -7388,6 +7472,7 @@ private struct LockerBubble: View {
                 ProfileAvatar(urlString: message.profiles?.avatarURL, name: message.authorName, size: 34, borderId: message.profiles?.equippedBorderId, accent: mineAccent)
             } else { Spacer(minLength: 34) }
         }
+        .sheet(isPresented: $showingEmojiPicker) { LockerEmojiPicker(onSelect: onReaction) }
         .sheet(isPresented: $showingTrophy) {
             if let trophy {
                 TrophyEvidenceView(trophy: trophy, title: trophy.trophyType.replacingOccurrences(of: "_", with: " ").uppercased())
@@ -10250,6 +10335,10 @@ struct AnnouncementsView: View {
                 userId: user.id,
                 announcementIds: loaded.filter(\.isUnread).map(\.id)
             )
+            for index in items.indices where items[index].isUnread {
+                items[index].announcementReads = [AnnouncementRead(userId: user.id)]
+            }
+            NotificationCenter.default.post(name: .announcementsReadChanged, object: active.leagueId)
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
