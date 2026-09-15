@@ -150,10 +150,9 @@ struct SafetyAndSupportView: View {
         .navigationTitle("Account Settings")
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(deleting)
-        .confirmationDialog(
+        .alert(
             "Permanently delete your account?",
-            isPresented: $showingDeleteConfirmation,
-            titleVisibility: .visible
+            isPresented: $showingDeleteConfirmation
         ) {
             Button("Delete Account Permanently", role: .destructive) {
                 Task { await deleteAccount() }
