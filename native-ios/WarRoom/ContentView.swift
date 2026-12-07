@@ -642,6 +642,7 @@ enum RegularSeasonWeaponEngine {
 
 private struct PicksView: View {
     @EnvironmentObject private var auth: AuthStore
+    @Environment(\.scenePhase) private var scenePhase
     let onKickoffLoaded: (Date?) -> Void
     let onBack: () -> Void
     @State private var league: LeagueMembership?
@@ -674,6 +675,9 @@ private struct PicksView: View {
                     ProgressView("Loading this week…")
                 } else if let loadErrorMessage {
                     ContentUnavailableView("Card unavailable", systemImage: "exclamationmark.triangle", description: Text(loadErrorMessage))
+                } else if let league, league.leagues.usesCfbPostseasonBoard {
+                    CfbPostseasonHubView(membership: league)
+                        .id(league.leagueId)
                 } else if let card {
                     let completedGames = card.cardGames.filter { draft[$0.id]?.side != nil && draft[$0.id]?.confidence != nil }.count
                     if !canEdit(card: card) {
@@ -822,6 +826,11 @@ private struct PicksView: View {
                 }
             }
             .task(id: auth.selectedLeagueId) { await load() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, !loading {
+                    Task { await load(onlyIfWeekChanged: true) }
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { RootBackButton(action: onBack) }
             }
@@ -864,16 +873,27 @@ private struct PicksView: View {
         }
     }
 
-    private func load() async {
+    private func load(onlyIfWeekChanged: Bool = false) async {
         guard let token = auth.token, let user = auth.user else { return }
-        loading = true
+        if !onlyIfWeekChanged { loading = true }
         do {
             let active = try await SupabaseAPI.activeLeague(token: token, userId: user.id, preferredLeagueId: auth.selectedLeagueId)
+            guard !Task.isCancelled else { return }
+            if onlyIfWeekChanged, loadErrorMessage == nil, league?.leagueId == active.leagueId,
+               league?.leagues.currentWeek == active.leagues.currentWeek { return }
+            league = active
+            if active.leagues.usesCfbPostseasonBoard {
+                card = nil
+                pick = nil
+                onKickoffLoaded(nil)
+                loadErrorMessage = nil
+                loading = false
+                return
+            }
             try? await SupabaseAPI.touchLastSeen(token: token, userId: user.id)
             async let loadedCard = SupabaseAPI.weekCard(token: token, leagueId: active.leagueId, weekNumber: active.leagues.currentWeek)
             async let loadedPick = SupabaseAPI.playerPick(token: token, leagueId: active.leagueId, userId: user.id, weekNumber: active.leagues.currentWeek)
             async let loadedMemberships = SupabaseAPI.leagueMemberships(token: token, userId: user.id)
-            league = active
             card = try await loadedCard
             let kickoff = card?.cardGames.compactMap { footballKickoffDate($0.startTime) }.min()
             onKickoffLoaded(kickoff)
@@ -3097,7 +3117,11 @@ struct HomeView: View {
                                 )
                             }.buttonStyle(WarRoomCardButtonStyle())
                         }
-                        if let scorecard = unreadRegularScorecard {
+                        if membership.leagues.usesCfbPostseasonBoard {
+                            NavigationLink { CfbPostseasonHubView(membership: membership) } label: {
+                                StatusCard(kicker: "CFB POSTSEASON · WEEK \(membership.leagues.currentWeek)", title: "Open the Bowl Board", detail: "View the bowl field and your CFP selections.", icon: "ticket.fill", accent: .yellow)
+                            }.buttonStyle(WarRoomCardButtonStyle())
+                        } else if let scorecard = unreadRegularScorecard {
                             Button { openRegularScorecard(scorecard) } label: {
                                 UnreadWeekResultCard(scorecard: scorecard, sportId: membership.leagues.sportId)
                             }.buttonStyle(WarRoomCardButtonStyle())
@@ -3250,7 +3274,7 @@ struct HomeView: View {
                         let postseasonIsOpen = membership.leagues.sportId.lowercased() == "nfl"
                             ? membership.leagues.currentWeek >= 19
                             : membership.leagues.currentWeek > membership.leagues.regularSeasonWeeks
-                        if postseasonIsOpen {
+                        if postseasonIsOpen && !membership.leagues.usesCfbPostseasonBoard {
                             if membership.leagues.sportId.lowercased() == "nfl" {
                                 NavigationLink { NflPostseasonCloudView(membership: membership) } label: {
                                     let phase = NflSeasonPhase.phase(week: membership.leagues.currentWeek)

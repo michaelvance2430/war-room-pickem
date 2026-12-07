@@ -2,6 +2,13 @@ import Testing
 @testable import WarRoom
 
 struct CfbPostseasonTests {
+    @Test func picksFollowTheLeagueIntoBowlWeek() {
+        for week in 4...21 {
+            #expect(CfbSeasonPhase.usesPostseasonBoard(sportId: "cfb", week: week, regularSeasonWeeks: 13) == (15...20).contains(week))
+            #expect(!CfbSeasonPhase.usesPostseasonBoard(sportId: "nfl", week: week, regularSeasonWeeks: 18))
+        }
+    }
+
     @Test func weekTransitions() {
         #expect(CfbSeasonPhase.phase(week: 14, regularSeasonWeeks: 14) == .regularSeason)
         #expect(CfbSeasonPhase.phase(week: 15, regularSeasonWeeks: 14) == .conferenceChampionships)
