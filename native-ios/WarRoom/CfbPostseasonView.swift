@@ -331,10 +331,14 @@ private struct BowlManiaView: View {
         }
         .navigationTitle("Bowl Mania").navigationBarTitleDisplayMode(.inline).preferredColorScheme(.dark)
         .task { await loadEntry() }
-        .confirmationDialog("REMOVE YOURSELF FROM COMMAND?", isPresented: $confirmingDeadHand, titleVisibility: .visible) {
-            Button("AUTHORIZE DEAD HAND", role: .destructive) { detonate(); Task { await lockBoard() } }
-            Button("Retain free will", role: .cancel) {}
-        } message: { Text("The machine chooses all 25 winners, spends all 100 points, and locks the board permanently. 60+ raw earns 1.5×. Below 60 is cut in half.") }
+        .alert("Risk half your bowl points?", isPresented: $confirmingDeadHand) {
+            Button("Keep my picks", role: .cancel) {}
+            Button("Go Nuclear and lock", role: .destructive) {
+                Task { await lockBoard(useDeadHand: true) }
+            }
+        } message: {
+            Text("Dead Hand replaces your picks with 25 automatic selections worth 4 points each and permanently locks the board. Below 60 points, you lose half your bowl score (56 becomes 28). At 60 or more, you earn 1.5× (60 becomes 90).")
+        }
         .navigationDestination(isPresented: $showingCfp) { CfbPlayoffBracketView(membership: membership, seeds: cfpSeeds, bowlGames: games) }
     }
 
@@ -353,7 +357,24 @@ private struct BowlManiaView: View {
     private var tierPicker: some View { HStack(spacing: 8) { tierButton(.marquee, "THE MARQUEE 15", .yellow); tierButton(.sicko, "THE SICKO 10", .green) } }
     private func tierButton(_ value: CfbBowlTier, _ title: String, _ color: Color) -> some View { Button { tier = value } label: { Text(title).font(.caption.weight(.black)).frame(maxWidth: .infinity).padding(14).foregroundStyle(tier == value ? .black : .white).background(tier == value ? color : .black.opacity(0.7), in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).stroke(color.opacity(0.5))) }.buttonStyle(.plain) }
 
-    private var deadHandButton: some View { Button { confirmingDeadHand = true } label: { HStack { Image(systemName: "hand.raised.fingers.spread.fill").font(.title); VStack(alignment: .leading) { Text("INITIATE DEAD HAND").font(.headline.weight(.black)); Text("THE MACHINE HAS IDENTIFIED SOMETHING IN BOISE").font(.system(size: 7, weight: .black)).tracking(0.5) }; Spacer(); Image(systemName: "radiation") }.padding(15).foregroundStyle(.red).background(.black, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).stroke(.red, lineWidth: 2)).shadow(color: .red.opacity(0.35), radius: 16) }.buttonStyle(.plain) }
+    private var deadHandButton: some View {
+        Button { confirmingDeadHand = true } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Go Nuclear · Dead Hand", systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline.bold())
+                Text("Score below 60 and lose half your bowl points. Score 60 or more and earn 1.5×.")
+                    .font(.subheadline)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(15)
+            .foregroundStyle(.red)
+            .background(.black, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(.red, lineWidth: 2))
+        }
+        .buttonStyle(.plain)
+        .disabled(loading || saving || locked || games.count != CfbPostseasonRules.bowlGameCount)
+    }
+
     private var deadHandReceipt: some View { Text("DEAD HAND ACTIVE · NO EDITS · NO APPEALS · FURTHER QUESTIONS DISCOURAGED").font(.caption2.weight(.black)).foregroundStyle(.red).frame(maxWidth: .infinity).padding(13).background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(.red.opacity(0.55))) }
 
     private func bowlCard(_ game: CfbBowlGame) -> some View {
@@ -430,7 +451,7 @@ private struct BowlManiaView: View {
     }
     private var lockControl: some View { Button { Task { await lockBoard() } } label: { Text(locked ? "BOWL BOARD LOCKED" : saving ? "SEALING BOWL BOARD…" : ready ? "LOCK BOWL BOARD" : loading ? "RECOVERING BOWL BOARD…" : picks.count < 25 ? "PICK \(25-picks.count) MORE BOWLS" : "ALLOCATE ALL 100 POINTS").font(.headline.weight(.black)).frame(maxWidth: .infinity).padding(16).foregroundStyle(.black).background(ready || locked ? Color.yellow : Color.gray, in: RoundedRectangle(cornerRadius: 14)) }.buttonStyle(.plain).disabled(!ready || locked || saving || loading) }
     private func adjust(_ id: String, _ delta: Int) { allocations[id] = max(1, (allocations[id] ?? 1) + delta) }
-    private func detonate() { for (index, game) in games.enumerated() { picks[game.id] = index.isMultiple(of: 2) ? game.away : game.home }; allocations = Dictionary(uniqueKeysWithValues: games.map { ($0.id, 4) }); deadHand = true; locked = true }
+
 
     @MainActor private func loadEntry() async {
         defer { loading = false }
@@ -463,11 +484,20 @@ private struct BowlManiaView: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    @MainActor private func lockBoard() async {
-        guard !saving, let token = auth.token else { return }
-        saving = true; error = nil
+    @MainActor private func lockBoard(useDeadHand: Bool = false) async {
+        guard !saving, !locked, let token = auth.token,
+              games.count == CfbPostseasonRules.bowlGameCount else { return }
+        saving = true
+        error = nil
+        let selectedPicks = useDeadHand ? Dictionary(uniqueKeysWithValues: games.enumerated().map { index, game in
+            (game.id, index.isMultiple(of: 2) ? game.away : game.home)
+        }) : picks
+        let selectedAllocations = useDeadHand ? Dictionary(uniqueKeysWithValues: games.map { ($0.id, 4) }) : allocations
         do {
-            let entry = try await SupabaseAPI.lockCfbBowlBoard(token: token, leagueId: membership.leagueId, seasonKey: seasonKey, picks: picks, allocations: allocations, deadHand: deadHand)
+            let entry = try await SupabaseAPI.lockCfbBowlBoard(token: token, leagueId: membership.leagueId, seasonKey: seasonKey, picks: selectedPicks, allocations: selectedAllocations, deadHand: useDeadHand)
+            picks = entry.bowlPicks
+            allocations = entry.bowlAllocations
+            deadHand = entry.deadHand
             locked = entry.bowlLockedAt != nil
         } catch {
             locked = false
