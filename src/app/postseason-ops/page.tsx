@@ -16,9 +16,13 @@ import {
   type CfbPostseasonSlate,
 } from "@/lib/postseason/cfb-cloud";
 
+import { canonicalSeasonYear } from "@/lib/postseason/season-identity";
+import { bowlField2026, cfpSeeds2026 } from "@/lib/postseason/field-2026";
+
 type View = "field" | "results";
 
 function blankBowls(): CfbPostseasonBowlGame[] {
+  if (canonicalSeasonYear() === 2026) return bowlField2026();
   return Array.from({ length: 25 }, (_, index) => ({
     id: `bowl-${String(index + 1).padStart(2, "0")}`,
     name: "",
@@ -38,9 +42,10 @@ export default function PostseasonOpsPage() {
   const [view, setView] = useState<View>("field");
   const [slate, setSlate] = useState<CfbPostseasonSlate | null>(null);
   const [bowls, setBowls] = useState<CfbPostseasonBowlGame[]>(blankBowls);
-  const [seeds, setSeeds] = useState<string[]>(Array(12).fill(""));
+  const [seeds, setSeeds] = useState<string[]>(() => canonicalSeasonYear() === 2026 ? [...cfpSeeds2026] : Array(12).fill(""));
   const [bowlResults, setBowlResults] = useState<Record<string, string>>({});
   const [cfpResults, setCfpResults] = useState<Record<string, string>>({});
+  const [fieldLoaded, setFieldLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -58,6 +63,7 @@ export default function PostseasonOpsPage() {
         }
         setBowlResults(nextResults.bowlResults);
         setCfpResults(nextResults.cfpResults);
+        setFieldLoaded(true);
       })
       .catch((cause) => setError(errorText(cause)));
   }, []);
@@ -90,14 +96,14 @@ export default function PostseasonOpsPage() {
   }
 
   async function publishField() {
-    if (!fieldReady || busy) return;
+    if (!fieldReady || busy || !fieldLoaded) return;
     const warning = slate
       ? "Replace the published postseason field? This is allowed only before any player has started an entry."
       : "Publish this 25-bowl board and 12-team CFP field to every league member?";
     if (!window.confirm(warning)) return;
     setBusy(true); setError(null); setNotice(null);
     const result = await publishCfbPostseasonSlate({
-      bowlGames: bowls.map((game, index) => ({ ...game, name: game.name.trim(), away: game.away.trim(), home: game.home.trim(), rank: index + 1 })),
+      bowlGames: bowls.map((game) => ({ ...game, name: game.name.trim(), away: game.away.trim(), home: game.home.trim() })),
       cfpSeeds: seeds.map((team) => team.trim()),
     });
     if (!result.ok) setError(result.error || "Could not publish the field.");
@@ -144,12 +150,13 @@ export default function PostseasonOpsPage() {
       {notice && <p className="mt-4 rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm text-primary">{notice}</p>}
 
       {view === "field" && <section className="mt-4 space-y-5">
-        <button type="button" disabled={busy} onClick={() => void pullPostseasonGames()} className="min-h-12 w-full rounded-xl bg-primary font-black text-black disabled:opacity-40">Pull Postseason Games</button>
+        {fieldLoaded && !slate && canonicalSeasonYear() === 2026 && <p>All 25 bowls and 12 CFP seeds are assigned. Review the field and publish to open selections for this league.</p>}
+        <button type="button" disabled={busy} onClick={() => void pullPostseasonGames()} className="min-h-12 w-full rounded-xl bg-primary font-black text-black disabled:opacity-40">Load Odds Matchups for Manual Changes</button>
         {availableGames.length > 0 && <div className="space-y-2 rounded-xl border border-border p-3"><label className="block text-sm font-bold">Assign matchup to bowl slot<select value={selectedSlot} onChange={e => setSelectedSlot(Number(e.target.value))} className="ml-2 bg-card">{bowls.map((b,i) => <option key={b.id} value={i}>{i < 15 ? `Marquee ${i+1}` : `Sicko ${i-14}`} {b.away}</option>)}</select></label>{availableGames.map(g => <button type="button" key={g.id} disabled={bowls.some((b,i) => i !== selectedSlot && [b.away,b.home].includes(g.awayTeam) && [b.away,b.home].includes(g.homeTeam))} onClick={() => { setBowls(current => current.map((b,i) => i === selectedSlot ? {...b, away:g.awayTeam, home:g.homeTeam} : b)); setSelectedSlot(i => Math.min(i+1,24)); }} className="block w-full rounded-lg border border-border p-2 text-left text-sm disabled:opacity-30">{g.awayTeam} vs {g.homeTeam} · {g.startTime}</button>)}</div>}
         {slate && <p className="rounded-xl border border-amber-300/30 bg-amber-300/5 p-3 text-xs text-amber-100">A field is already published. The database will reject replacement after any player begins an entry or any result is recorded.</p>}
         <div><h2 className="mb-2 text-xs font-black uppercase tracking-[.16em] text-amber-300">25 Bowl Games</h2><div className="space-y-3">{bowls.map((game, index) => <article key={game.id} className="rounded-2xl border border-border bg-card p-3"><p className="mb-2 text-[9px] font-black uppercase tracking-wide text-muted">{index < 15 ? `Marquee ${index + 1}` : `Sicko ${index - 14}`}</p><input value={game.name} onChange={(event) => updateBowl(index, "name", event.target.value)} placeholder="Bowl name" className="min-h-11 w-full rounded-xl border border-border bg-black/25 px-3 text-sm font-bold"/><div className="mt-2 grid grid-cols-2 gap-2"><input value={game.away} onChange={(event) => updateBowl(index, "away", event.target.value)} placeholder="Away team" className="min-h-11 rounded-xl border border-border bg-black/25 px-3 text-xs"/><input value={game.home} onChange={(event) => updateBowl(index, "home", event.target.value)} placeholder="Home team" className="min-h-11 rounded-xl border border-border bg-black/25 px-3 text-xs"/></div></article>)}</div></div>
         <div><h2 className="mb-2 text-xs font-black uppercase tracking-[.16em] text-sky-300">12-Team CFP Seeds</h2><div className="grid gap-2 sm:grid-cols-2">{seeds.map((team, index) => <label key={index} className="flex min-h-12 items-center gap-2 rounded-xl border border-border bg-card px-3"><strong className="w-6 text-center text-sky-300">{index + 1}</strong><input value={team} onChange={(event) => setSeeds((current) => current.map((value, seedIndex) => seedIndex === index ? event.target.value : value))} placeholder={`Seed ${index + 1}`} className="min-h-10 flex-1 bg-transparent text-sm outline-none"/></label>)}</div></div>
-        <button type="button" disabled={busy || !fieldReady} onClick={() => void publishField()} className="sticky bottom-3 min-h-14 w-full rounded-2xl bg-amber-300 text-sm font-black text-black disabled:opacity-35">{slate ? "Replace Published Field" : "Publish Postseason Field"}</button>
+        <button type="button" disabled={busy || !fieldReady || !fieldLoaded} onClick={() => void publishField()} className="sticky bottom-3 min-h-14 w-full rounded-2xl bg-amber-300 text-sm font-black text-black disabled:opacity-35">{slate ? "Replace Published Field" : "Publish Postseason Field"}</button>
       </section>}
 
       {view === "results" && slate && <section className="mt-4 space-y-6">
