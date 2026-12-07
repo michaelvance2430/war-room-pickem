@@ -40,7 +40,8 @@ export async function GET(req: Request) {
     weekRaw != null && weekRaw !== ""
       ? parseInt(weekRaw, 10)
       : Number.NaN;
-  const filterByWeek = !dryRun && !Number.isNaN(weekNumber);
+  const postseason = searchParams.get("postseason") === "1";
+  const filterByWeek = !postseason && !dryRun && !Number.isNaN(weekNumber);
   const weekForLog = filterByWeek ? weekNumber : null;
 
   if (dryRun && !isAppCreator(identity.userId)) {
@@ -141,6 +142,7 @@ export async function GET(req: Request) {
       /* ignore ranking failures */
     }
 
+    if (postseason) games = games.filter(g => Date.parse(g.commenceTime || "") > Date.now());
     const unfilteredCount = games.length;
     let weekLabel: string | null = null;
     let window: { startDate: string; endDate: string } | null = null;
