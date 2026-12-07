@@ -47,7 +47,6 @@
     "release_metadata",
     "release_gate_tests",
     "live_poll_access",
-    "live_poll_member_confirmation",
     "locker_database",
     "locker_ui",
     "unread_traffic",
@@ -59,5 +58,8 @@
     "review_notes_recording_attached",
     "commissioner_deletion_resolved"
   ],
-  "excluded_commits": {}
+  "excluded_commits": {},
+  "deferred_checks": {
+    "live_poll_member_confirmation": "Deferred by the commissioner for build 35. Member feedback on the Top 12 poll will be revisited after the football season."
+  }
 }
