@@ -23,7 +23,7 @@ import {
   resolvePlayerActiveWeek,
   weekProgressLabel,
 } from "@/lib/active-week";
-import { firstSeasonWeek, SEASON_MAX_WEEK } from "@/lib/season-calendar";
+import { firstSeasonWeek, SEASON_MAX_WEEK, usesCfbPostseasonBoard } from "@/lib/season-calendar";
 import { isCrystalBallOpeningWeek } from "@/lib/league-hub-actions";
 
 type HeroState = {
@@ -226,7 +226,7 @@ export default function HomeWeekHero() {
         // Wrong active-week stamp? Prefer another *published* card (never draft-only)
         // Never invent a CFB Week 0 card for NFL rooms.
         let liveWeek = week;
-        if (!isFormallyPublishedCard(card)) {
+        if (!isFormallyPublishedCard(card) && !usesCfbPostseasonBoard(sport, week)) {
           const best = await loadBestAvailableWeekCard(week).catch(() => null);
           if (
             best?.card &&
@@ -498,6 +498,15 @@ export default function HomeWeekHero() {
     primaryHref = "/";
     primaryLabel = "Refresh status";
     secondaryHref = null;
+  } else if (usesCfbPostseasonBoard(sportId, state.week)) {
+    title = "Bowl Mania and CFP picks";
+    body = "Open the postseason field to make or review your selections.";
+    primaryHref = "/postseason";
+    primaryLabel = "Open postseason picks";
+    if (state.isCommish) {
+      secondaryHref = "/postseason-ops";
+      secondaryLabel = "Manage postseason field";
+    }
   } else if (!state.isOps && state.needsNflTeam) {
     eyebrow = "Required · NFL";
     title = "Pick your NFL team";

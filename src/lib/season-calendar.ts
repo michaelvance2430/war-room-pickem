@@ -344,6 +344,11 @@ export function seasonPhase(weekNumber: number): SeasonPhase {
   return "other";
 }
 
+/** Bowl and CFP selections use the postseason slate instead of weekly cards. */
+export function usesCfbPostseasonBoard(sportId: string | null | undefined, week: number): boolean {
+  return (sportId || "cfb") === "cfb" && week > DEFAULT_CUT_LOCK_WEEK && week <= FULL_SEASON_MAX_WEEK;
+}
+
 /** NFL-aware phase: 1–18 RS, 19–22 playoffs (honest labels). */
 export function seasonPhaseForSport(
   weekNumber: number,

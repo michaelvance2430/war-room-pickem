@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { loadBestAvailableWeekCard, loadWeekCard } from "@/lib/cloud";
+import { usesCfbPostseasonBoard } from "@/lib/season-calendar";
 import { getLeague } from "@/lib/league";
 import { resolvePlayerActiveWeek } from "@/lib/active-week";
 import {
@@ -26,6 +27,7 @@ export default function HomeLockMissionClock() {
     void (async () => {
       try {
         const { week } = await resolvePlayerActiveWeek({ persistIfOps: false });
+        if (usesCfbPostseasonBoard(getLeague()?.sportId, week)) return;
         let card = await loadWeekCard(week).catch(() => null);
         let liveWeek = week;
 

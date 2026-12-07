@@ -33,6 +33,8 @@ import {
   cardRevision,
   type CloudCard,
 } from "@/lib/cloud";
+import { usesCfbPostseasonBoard } from "@/lib/season-calendar";
+import { readActiveWeekFallback } from "@/lib/active-week-storage";
 import { resolvePlayerActiveWeek } from "@/lib/active-week";
 import { createClient } from "@/lib/supabase/client";
 import { scoreWeek, type GameResult } from "@/lib/scoring";
@@ -512,15 +514,13 @@ export default function PicksClient() {
         return null;
       }
 
-      const localWeek = (() => {
-        try {
-          const s = localStorage.getItem("warroom-active-week");
-          const n = s != null ? parseInt(s, 10) : week;
-          return Number.isFinite(n) ? n : week;
-        } catch {
-          return week;
-        }
-      })();
+      const localWeek = readActiveWeekFallback({
+        userId: session.playerId, leagueId: session.leagueId, sportId: league?.sportId,
+      });
+      if (!opts.explicit && usesCfbPostseasonBoard(league?.sportId, await loadLeagueActiveWeek())) {
+        router.replace("/postseason");
+        return null;
+      }
 
       let target = opts.explicit ? week : opts.isInitial ? localWeek : week;
 
@@ -563,6 +563,10 @@ export default function PicksClient() {
           listPublishedWeekNumbers().catch(() => [] as number[]),
         ]);
 
+        if (!opts.explicit && usesCfbPostseasonBoard(league?.sportId, resolved.week)) {
+          router.replace("/postseason");
+          return null;
+        }
         setActiveWeek(resolved.week);
         if (resolved.scored?.length) setScoredWeeks(resolved.scored);
         // Always replace — empty list means no cards yet (clear stale league residue)
@@ -616,7 +620,7 @@ export default function PicksClient() {
         setViewWeek(target);
         viewWeekRef.current = target;
         try {
-          localStorage.setItem("warroom-active-week", String(target));
+          localStorage.setItem("warroom-active-week", String(resolved.week));
         } catch {
           /* ok */
         }
@@ -689,6 +693,10 @@ export default function PicksClient() {
     lastSoftRefreshAt.current = now;
 
     const active = await loadLeagueActiveWeek();
+    if (usesCfbPostseasonBoard(getLeague()?.sportId, active)) {
+      router.replace("/postseason");
+      return;
+    }
     setActiveWeek(active);
     void refreshPublishedList();
     // Only re-pull card for the week you're looking at
@@ -696,7 +704,7 @@ export default function PicksClient() {
     if (cloud?.games?.length) {
       await applyCard(cloud, { isInitial: false });
     }
-  }, [applyCard, refreshPublishedList]);
+  }, [applyCard, refreshPublishedList, router]);
 
   async function selectWeek(week: number) {
     if (week === viewWeek && hasCard) return;
@@ -1023,17 +1031,6 @@ export default function PicksClient() {
       setPracticeMode(false);
       practiceModeRef.current = false;
       try {
-        try {
-          const s = localStorage.getItem("warroom-active-week");
-          const n = s != null ? parseInt(s, 10) : 1;
-          if (Number.isFinite(n)) {
-            setActiveWeek(n);
-            setViewWeek(n);
-            viewWeekRef.current = n;
-          }
-        } catch {
-          /* ignore */
-        }
         await loadWeek(viewWeekRef.current, { isInitial: true });
       } catch {
         setLoadError(null);
