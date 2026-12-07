@@ -283,6 +283,10 @@ struct LeagueMembership: Decodable, Identifiable, Sendable {
 }
 
 struct LeagueSummary: Decodable, Sendable {
+    var usesCfbPostseasonBoard: Bool {
+        CfbSeasonPhase.usesPostseasonBoard(sportId: sportId, week: currentWeek, regularSeasonWeeks: regularSeasonWeeks)
+    }
+
     let name: String
     let code: String
     let sportId: String

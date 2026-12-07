@@ -21,6 +21,10 @@ enum CfbSeasonPhase: String, Codable, Sendable {
         return .seasonComplete
     }
 
+    static func usesPostseasonBoard(sportId: String, week: Int, regularSeasonWeeks: Int) -> Bool {
+        sportId.lowercased() == "cfb" && ((regularSeasonWeeks + 2)...(regularSeasonWeeks + 7)).contains(week)
+    }
+
     var isPostseasonScoring: Bool {
         switch self {
         case .bowlMania, .cfpFirstRound, .cfpQuarterfinals, .cfpSemifinals, .cfpChampionship: true
