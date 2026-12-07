@@ -187,6 +187,19 @@ private struct BowlManiaView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     header
+                    // Commissioners retain direct field access after the league
+                    // has moved from Championship Saturday into Bowl Mania.
+                    // Previously the builder appeared only on an error screen.
+                    if auth.user.map({ membership.isCommissioner(userId: $0.id) }) == true {
+                        NavigationLink { CfbPostseasonSlateBuilderView(membership: membership) } label: {
+                            Label("BUILD / REVIEW BOWL MANIA + CFP FIELD", systemImage: "hammer.fill")
+                                .font(.headline.weight(.black))
+                                .frame(maxWidth: .infinity)
+                                .padding(15)
+                                .foregroundStyle(.black)
+                                .background(.cyan, in: RoundedRectangle(cornerRadius: 14))
+                        }.buttonStyle(.plain)
+                    }
                     if locked { resultStatus }
                     metrics
                     tierPicker
