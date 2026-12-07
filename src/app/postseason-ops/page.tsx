@@ -103,7 +103,7 @@ export default function PostseasonOpsPage() {
     if (!window.confirm(warning)) return;
     setBusy(true); setError(null); setNotice(null);
     const result = await publishCfbPostseasonSlate({
-      bowlGames: bowls.map((game) => ({ ...game, name: game.name.trim(), away: game.away.trim(), home: game.home.trim() })),
+      bowlGames: bowls.map((game) => ({ ...game, hosts_cfp: game.hosts_cfp ?? false, name: game.name.trim(), away: game.away.trim(), home: game.home.trim() })),
       cfpSeeds: seeds.map((team) => team.trim()),
     });
     if (!result.ok) setError(result.error || "Could not publish the field.");
