@@ -101,6 +101,8 @@ enum SeasonCardBuildGate {
         if authority.lookupCompleted, authority.window == nil {
             return false
         }
+        // Football callers pass the league’s current week. Bowl selection opens on phase advance.
+        if normalized == "cfb" && week == 15 { return true }
         guard let unlock = unlockDate(sportId: sportId, week: week) else { return false }
         return date >= unlock
     }
