@@ -34,9 +34,15 @@ const cardSize=(card:CardRow)=>{
   if(card.card_kind==="conference_championship")return 4;
   const sport=sportForCard(card);
   if(["ncaam","ncaaw"].includes(sport))return 10;
-  if(sport==="cfb"){
+  if(sport==="nfl"){
+    // Match publish_week_card_atomic: NFL weekly boards support 5–30 games.
     const selected=card.card_games?.length??0;
-    return selected>=5&&selected<=10?selected:-1;
+    return selected>=5&&selected<=30?selected:-1;
+  }
+  if(sport==="cfb"){
+    // Match publish_week_card_atomic: CFB weekly boards support 5–30 games.
+    const selected=card.card_games?.length??0;
+    return selected>=5&&selected<=30?selected:-1;
   }
   return 5;
 };
