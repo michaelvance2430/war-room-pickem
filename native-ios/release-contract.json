@@ -1,6 +1,6 @@
 {
-  "version": "3.5",
-  "build": "34",
+  "version": "3.5.1",
+  "build": "35",
   "bundle_id": "com.warroompicks.WarRoom",
   "project_id": "dorhjepugsjpmnuzdzck",
   "required_commits": {
@@ -13,7 +13,10 @@
     "Locker Room replies and photos": "7a465dd",
     "Password visibility": "ed97488",
     "Build 34 conversations, read alerts and owner deletion": "5d3c1b8",
-    "Interactive simulator and live Top 12 refresh": "c272e36"
+    "Interactive simulator and live Top 12 refresh": "c272e36",
+    "Week 15 commissioner access": "631dcd8",
+    "Native postseason Picks and Home": "a3839b0",
+    "Bowl Nuclear risk confirmation": "0adf906"
   },
   "functions": {
     "cfb-polls": {
