@@ -462,6 +462,33 @@ export default function WeekOpsClient() {
     );
   }
 
+  // CFB postseason is a different product surface from the five-game weekly card.
+  // Once the league enters Bowl Selection (week 15), send commissioners to the
+  // Bowl Mania / CFP builder immediately; do not wait for another weekly window.
+  // Preserve scoring access if a legacy postseason week card already exists.
+  if (sportId === "cfb" && week >= 15 && step !== "score" && !scoreCard?.games?.length) {
+    return (
+      <main className="mx-auto min-h-screen max-w-lg px-4 py-8">
+        <p className="text-xs font-black uppercase tracking-widest text-primary">Phase III · CFB Postseason</p>
+        <h1 className="mt-2 text-3xl font-black">Bowl Mania + CFP</h1>
+        <p className="mt-3 text-sm text-muted">
+          Your league has reached postseason selection. The commissioner can
+          build and publish the bowl board and 12-team playoff bracket now.
+          There is no seven-day wait for postseason fields.
+        </p>
+        <Link
+          href="/postseason-ops"
+          className="mt-6 flex min-h-14 items-center justify-center rounded-2xl bg-primary px-4 text-center font-black text-black"
+        >
+          Build Postseason Field
+        </Link>
+        <Link href="/postseason" className="mt-4 block text-center text-sm font-bold text-primary">
+          View Player Postseason
+        </Link>
+      </main>
+    );
+  }
+
   const buildStep = typeof step === "number" ? step : 0;
 
   return (
