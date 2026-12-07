@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import { fetchFootballOdds } from "@/lib/odds";
+import { createClient } from "@/lib/supabase/client";
 import { useEffect, useMemo, useState } from "react";
 import { getSession } from "@/lib/league";
 import {
@@ -59,6 +61,21 @@ export default function PostseasonOpsPage() {
       })
       .catch((cause) => setError(errorText(cause)));
   }, []);
+
+  const [availableGames, setAvailableGames] = useState<Awaited<ReturnType<typeof fetchFootballOdds>>["games"]>([]);
+  const [selectedSlot, setSelectedSlot] = useState(0);
+
+  async function pullPostseasonGames() {
+    setBusy(true); setError(null); setNotice(null);
+    try {
+      const { data } = await createClient().auth.getSession();
+      const response = await fetch("/api/odds/ncaaf?postseason=1", { headers: { Authorization: `Bearer ${data.session?.access_token || ""}` }, cache: "no-store" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "Could not pull games");
+      setAvailableGames(payload.games || []);
+      setNotice(`${payload.games?.length || 0} upcoming matchups loaded. Assign bowl games to slots; verify official bowl names and CFP seeds before publishing.`);
+    } catch (cause) { setError(errorText(cause)); } finally { setBusy(false); }
+  }
 
   const fieldReady = bowls.length === 25
     && bowls.every((game) => game.name.trim() && game.away.trim() && game.home.trim() && game.away.trim() !== game.home.trim())
@@ -127,6 +144,8 @@ export default function PostseasonOpsPage() {
       {notice && <p className="mt-4 rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm text-primary">{notice}</p>}
 
       {view === "field" && <section className="mt-4 space-y-5">
+        <button type="button" disabled={busy} onClick={() => void pullPostseasonGames()} className="min-h-12 w-full rounded-xl bg-primary font-black text-black disabled:opacity-40">Pull Postseason Games</button>
+        {availableGames.length > 0 && <div className="space-y-2 rounded-xl border border-border p-3"><label className="block text-sm font-bold">Assign matchup to bowl slot<select value={selectedSlot} onChange={e => setSelectedSlot(Number(e.target.value))} className="ml-2 bg-card">{bowls.map((b,i) => <option key={b.id} value={i}>{i < 15 ? `Marquee ${i+1}` : `Sicko ${i-14}`} {b.away}</option>)}</select></label>{availableGames.map(g => <button type="button" key={g.id} disabled={bowls.some((b,i) => i !== selectedSlot && [b.away,b.home].includes(g.awayTeam) && [b.away,b.home].includes(g.homeTeam))} onClick={() => { setBowls(current => current.map((b,i) => i === selectedSlot ? {...b, away:g.awayTeam, home:g.homeTeam} : b)); setSelectedSlot(i => Math.min(i+1,24)); }} className="block w-full rounded-lg border border-border p-2 text-left text-sm disabled:opacity-30">{g.awayTeam} vs {g.homeTeam} · {g.startTime}</button>)}</div>}
         {slate && <p className="rounded-xl border border-amber-300/30 bg-amber-300/5 p-3 text-xs text-amber-100">A field is already published. The database will reject replacement after any player begins an entry or any result is recorded.</p>}
         <div><h2 className="mb-2 text-xs font-black uppercase tracking-[.16em] text-amber-300">25 Bowl Games</h2><div className="space-y-3">{bowls.map((game, index) => <article key={game.id} className="rounded-2xl border border-border bg-card p-3"><p className="mb-2 text-[9px] font-black uppercase tracking-wide text-muted">{index < 15 ? `Marquee ${index + 1}` : `Sicko ${index - 14}`}</p><input value={game.name} onChange={(event) => updateBowl(index, "name", event.target.value)} placeholder="Bowl name" className="min-h-11 w-full rounded-xl border border-border bg-black/25 px-3 text-sm font-bold"/><div className="mt-2 grid grid-cols-2 gap-2"><input value={game.away} onChange={(event) => updateBowl(index, "away", event.target.value)} placeholder="Away team" className="min-h-11 rounded-xl border border-border bg-black/25 px-3 text-xs"/><input value={game.home} onChange={(event) => updateBowl(index, "home", event.target.value)} placeholder="Home team" className="min-h-11 rounded-xl border border-border bg-black/25 px-3 text-xs"/></div></article>)}</div></div>
         <div><h2 className="mb-2 text-xs font-black uppercase tracking-[.16em] text-sky-300">12-Team CFP Seeds</h2><div className="grid gap-2 sm:grid-cols-2">{seeds.map((team, index) => <label key={index} className="flex min-h-12 items-center gap-2 rounded-xl border border-border bg-card px-3"><strong className="w-6 text-center text-sky-300">{index + 1}</strong><input value={team} onChange={(event) => setSeeds((current) => current.map((value, seedIndex) => seedIndex === index ? event.target.value : value))} placeholder={`Seed ${index + 1}`} className="min-h-10 flex-1 bg-transparent text-sm outline-none"/></label>)}</div></div>
