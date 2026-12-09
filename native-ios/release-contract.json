@@ -1,6 +1,6 @@
 {
-  "version": "3.5.1",
-  "build": "35",
+  "version": "3.5.2",
+  "build": "36",
   "bundle_id": "com.warroompicks.WarRoom",
   "project_id": "dorhjepugsjpmnuzdzck",
   "required_commits": {
@@ -16,7 +16,8 @@
     "Interactive simulator and live Top 12 refresh": "c272e36",
     "Week 15 commissioner access": "631dcd8",
     "Native postseason Picks and Home": "a3839b0",
-    "Bowl Nuclear risk confirmation": "0adf906"
+    "Bowl Nuclear risk confirmation": "0adf906",
+    "Fixed ATS bowl scoring and frozen lines": "28d3b90"
   },
   "functions": {
     "cfb-polls": {
@@ -37,7 +38,10 @@
     "build32_thirty_game_cards",
     "build34_locker_replies_photos",
     "build34_owner_deletion_continuity",
-    "build34_locker_mute_guard"
+    "build34_locker_mute_guard",
+    "cfb_bowl_spreads_and_equal_scoring",
+    "schedule_bowl_line_pull",
+    "validate_bowl_sides_without_confidence"
   ],
   "checks": [
     "poll_handler",
