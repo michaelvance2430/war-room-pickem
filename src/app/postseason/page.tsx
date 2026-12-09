@@ -1,5 +1,6 @@
 "use client";
 
+import { createClient } from "@/lib/supabase/client";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { getSession } from "@/lib/league";
@@ -21,7 +22,8 @@ export default function CfbPostseasonPage() {
   const [entry, setEntry] = useState<CfbPostseasonEntry | null>(null);
   const [tab, setTab] = useState<Tab>("bowls");
   const [picks, setPicks] = useState<Record<string, string>>({});
-  const [allocations, setAllocations] = useState<Record<string, number>>({});
+  const [lines, setLines] = useState<Record<string, string>>({});
+  const [oddsError, setOddsError] = useState(false);
   const [cfpPicks, setCfpPicks] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [canOperate, setCanOperate] = useState(false);
@@ -38,11 +40,6 @@ export default function CfbPostseasonPage() {
         setSlate(nextSlate);
         setEntry(nextEntry);
         setPicks(nextEntry?.bowlPicks || {});
-        setAllocations(
-          nextEntry?.bowlAllocations && Object.keys(nextEntry.bowlAllocations).length
-            ? nextEntry.bowlAllocations
-            : Object.fromEntries((nextSlate?.bowlGames || []).map((game) => [game.id, 4]))
-        );
         setCfpPicks(nextEntry?.cfpPicks || {});
       })
       .catch((cause) => setError(cause instanceof Error ? cause.message : "Could not load postseason."))
@@ -50,21 +47,27 @@ export default function CfbPostseasonPage() {
     return () => { cancelled = true; };
   }, []);
 
-  const total = Object.values(allocations).reduce((sum, value) => sum + (Number(value) || 0), 0);
-  const pickedBowls = slate?.bowlGames.filter((game) => !!picks[game.id]).length || 0;
-  const bowlReady = !!slate && slate.bowlGames.length === 25 && pickedBowls === 25 && total === 100 && slate.bowlGames.every((game) => Number.isInteger(allocations[game.id]) && allocations[game.id] >= 1);
+  useEffect(() => {
+    if (!slate) return;
+    const controller = new AbortController();
+    async function loadLines() {
+      if (!slate) return;
+      const { data: result, error } = await createClient().rpc("cfb_bowl_line_labels", {
+        p_league_id: slate.leagueId, p_season_key: slate.seasonKey,
+      }).abortSignal(controller.signal);
+      if (error) throw error;
+      if (!controller.signal.aborted) setLines(result);
+    }
+    void loadLines().catch(() => { if (!controller.signal.aborted) setOddsError(true); });
+    return () => controller.abort();
+  }, [slate]);
+
+  const pickedBowls = slate?.bowlGames.filter(game => [game.away, game.home].includes(picks[game.id])).length || 0;
+  const bowlReady = slate?.bowlGames.length === 25 && pickedBowls === 25;
   const cfpGames = useMemo(() => cfpMatchups(slate?.cfpSeeds || [], cfpPicks), [slate?.cfpSeeds, cfpPicks]);
   const cfpReady = CFB_CFP_GAME_ORDER.every((id) => !!cfpPicks[id]);
   const bowlLocked = !!entry?.bowlLockedAt;
   const cfpLocked = !!entry?.cfpLockedAt;
-
-  function adjust(gameId: string, delta: number) {
-    if (bowlLocked) return;
-    setAllocations((current) => ({
-      ...current,
-      [gameId]: Math.max(1, (current[gameId] || 1) + delta),
-    }));
-  }
 
   function chooseCfp(gameId: string, team: string) {
     if (cfpLocked || team === "TBD" || !slate) return;
@@ -74,7 +77,7 @@ export default function CfbPostseasonPage() {
   async function persist(lock: Tab | null) {
     if (!slate || busy) return;
     if (lock === "bowls" && !bowlReady) {
-      setError("Pick all 25 bowls and allocate exactly 100 positive points.");
+      setError("Pick a team in all 25 bowls.");
       return;
     }
     if (lock === "cfp" && !cfpReady) {
@@ -87,7 +90,7 @@ export default function CfbPostseasonPage() {
     setNotice(null);
     const result = await saveMyCfbPostseasonEntry({
       bowlPicks: picks,
-      bowlAllocations: allocations,
+      bowlAllocations: entry?.bowlLockedAt ? entry.bowlAllocations : Object.fromEntries(slate.bowlGames.map(game => [game.id, 4])),
       cfpPicks,
       lockBowl: lock === "bowls",
       lockCfp: lock === "cfp",
@@ -120,7 +123,7 @@ export default function CfbPostseasonPage() {
       <header className="rounded-2xl border border-amber-300/35 bg-amber-300/5 p-4">
         <p className="text-[9px] font-black uppercase tracking-[.2em] text-amber-300">CFB Phase III · Cloud certified</p>
         <h1 className="mt-1 text-3xl font-black">Postseason Command</h1>
-        <p className="mt-2 text-xs text-muted">Bowl bankroll and CFP bracket save to the league. Locked picks cannot be changed.</p>
+        <p className="mt-2 text-xs text-muted">Pick the team that covers the listed spread. Each cover earns four points. A push earns zero. Locked picks cannot be changed.</p>
         <div className="mt-3 grid grid-cols-2 gap-2 text-center text-xs font-bold">
           <Link href="/championship" className="rounded-xl border border-primary/35 p-2 text-primary">Championship</Link>
           <Link href="/toilet-bowl" className="rounded-xl border border-toilet/35 p-2 text-toilet">Toilet Bowl</Link>
@@ -138,8 +141,7 @@ export default function CfbPostseasonPage() {
 
       {tab === "bowls" && (
         <section className="mt-4 space-y-3">
-          <div className="sticky top-2 z-20 grid grid-cols-3 gap-2 rounded-2xl border border-amber-300/45 bg-black/95 p-3 text-center backdrop-blur">
-            <Metric label="Allocated" value={`${total}/100`} alert={total !== 100} />
+          <div className="sticky top-2 z-20 grid grid-cols-2 gap-2 rounded-2xl border border-amber-300/45 bg-black/95 p-3 text-center backdrop-blur">
             <Metric label="Picks" value={`${pickedBowls}/25`} alert={pickedBowls !== 25} />
             <Metric label="Status" value={bowlLocked ? "LOCKED" : "OPEN"} />
           </div>
@@ -147,7 +149,7 @@ export default function CfbPostseasonPage() {
             <article key={game.id} className={`rounded-2xl border p-3 ${game.tier === "sicko" ? "border-lime-300/30 bg-lime-950/10" : "border-amber-300/25 bg-card"}`}>
               <div className="flex items-start justify-between gap-3">
                 <div><p className="text-[8px] font-black uppercase tracking-wide text-muted">{game.tier === "sicko" ? `Sicko ${index - 14}` : `Marquee ${index + 1}`}</p><h2 className="text-sm font-black">{game.name}</h2></div>
-                <div className="flex items-center gap-1"><button type="button" disabled={bowlLocked || allocations[game.id] <= 1} onClick={() => adjust(game.id, -1)} className="min-h-11 min-w-11 rounded-lg border border-border text-xl disabled:opacity-30">−</button><strong className="min-w-8 text-center text-xl">{allocations[game.id] || 1}</strong><button type="button" disabled={bowlLocked || total >= 100} onClick={() => adjust(game.id, 1)} className="min-h-11 min-w-11 rounded-lg border border-border text-xl disabled:opacity-30">+</button></div>
+                <span className="text-xs text-muted">{lines[game.id] || (oddsError ? "Odds unavailable" : "Line pending")}</span>
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2">{[game.away, game.home].map((team) => <button key={team} type="button" disabled={bowlLocked} onClick={() => setPicks((current) => ({ ...current, [game.id]: team }))} className={`min-h-12 rounded-xl border px-2 text-left text-[11px] font-bold disabled:opacity-80 ${picks[game.id] === team ? "border-primary bg-primary text-black" : "border-border"}`}>{team}</button>)}</div>
             </article>

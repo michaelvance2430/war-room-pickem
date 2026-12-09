@@ -1519,6 +1519,27 @@ enum SupabaseAPI {
         return try await send(request, as: SeedFoundryRivalryHistoryResponse.self)
     }
 
+    static func recordBowlFinal(token: String, leagueId: UUID, seasonKey: Int, gameId: String, away: Int, home: Int) async throws -> String {
+        let url = SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/record_cfb_bowl_final")
+        var request = authorizedRequest(url: url, token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_league_id": leagueId.uuidString, "p_season_key": seasonKey, "p_game_id": gameId,
+            "p_away_score": away, "p_home_score": home
+        ])
+        return try await send(request, as: String.self)
+    }
+
+    static func bowlLines(token: String, leagueId: UUID, seasonKey: Int) async throws -> [String: String] {
+        let url = SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/cfb_bowl_line_labels")
+        var request = authorizedRequest(url: url, token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["p_league_id": leagueId.uuidString, "p_season_key": seasonKey])
+        return try await send(request, as: [String: String].self)
+    }
+
     static func footballOdds(token: String, leagueId: UUID, sportId: String, weekNumber: Int) async throws -> OddsFeed {
         var request = URLRequest(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/football-odds"))
         request.httpMethod = "POST"

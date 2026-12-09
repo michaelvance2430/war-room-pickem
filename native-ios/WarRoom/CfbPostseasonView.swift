@@ -73,7 +73,7 @@ private struct CfbPostseasonSlateBuilderView: View {
     @State private var error: String?
     @State private var published = false
 
-    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) }
+    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) - (Calendar.current.component(.month, from: Date()) < 7 ? 1 : 0) }
     private var complete: Bool {
         bowls.allSatisfy { !$0.away.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.home.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } &&
         seeds.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } && Set(seeds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }).count == 12
@@ -163,7 +163,8 @@ private struct BowlManiaView: View {
     let membership: LeagueMembership
     @State private var tier: CfbBowlTier = .marquee
     @State private var picks: [String: String] = [:]
-    @State private var allocations: [String: Int] = [:]
+    @State private var lines: [String: String] = [:]
+    @State private var oddsUnavailable = false
     @State private var locked = false
     @State private var deadHand = false
     @State private var confirmingDeadHand = false
@@ -177,10 +178,12 @@ private struct BowlManiaView: View {
     @State private var bowlResultsCount = 0
 
     private var visibleGames: [CfbBowlGame] { games.filter { $0.tier == tier } }
-    private var allocated: Int { allocations.values.reduce(0, +) }
-    private var remaining: Int { CfbPostseasonRules.bankroll - allocated }
-    private var ready: Bool { picks.count == 25 && allocations.count == 25 && remaining == 0 && allocations.values.allSatisfy { $0 > 0 } }
-    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) }
+    private var ready: Bool {
+        games.count == 25 && games.allSatisfy { game in
+            picks[game.id] == game.home || picks[game.id] == game.away
+        }
+    }
+    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) - (Calendar.current.component(.month, from: Date()) < 7 ? 1 : 0) }
     var body: some View {
         ZStack {
             LinearGradient(colors: [Color(red: 0.22, green: 0.09, blue: 0.01), .black, Color(red: 0.08, green: 0.035, blue: 0.005)], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
@@ -244,11 +247,11 @@ private struct BowlManiaView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("PHASE III · POSTSEASON").font(.caption2.weight(.black)).tracking(2).foregroundStyle(.yellow)
             Text("BOWL MANIA").font(.system(size: 39, weight: .black)).fontWidth(.condensed)
-            Text("Fifteen bowls you want to pick. Ten bowls you have no business knowing. Every game starts at four points. Put all 100 on the board.").font(.footnote.weight(.semibold)).foregroundStyle(.white.opacity(0.62))
+            Text("Fifteen bowls you want to pick. Ten bowls you have no business knowing. Pick against the listed spread. A cover earns four points. A push earns zero.").font(.footnote.weight(.semibold)).foregroundStyle(.white.opacity(0.62))
         }.padding(18).background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.yellow.opacity(0.42)))
     }
 
-    private var metrics: some View { HStack(spacing: 8) { metric("ALLOCATED", "\(allocated)", allocated == 100 ? .green : .yellow); metric("REMAINING", "\(remaining)", remaining == 0 ? .green : .orange); metric("PICKS", "\(picks.count)/25", picks.count == 25 ? .green : .yellow) } }
+    private var metrics: some View { HStack(spacing: 8) { metric("PICKS", "\(picks.count)/25", picks.count == 25 ? .green : .yellow) } }
     private var resultStatus: some View { HStack { VStack(alignment: .leading, spacing: 3) { Text(bowlScore == nil ? "RESULTS IN PROGRESS" : "BOWL MANIA FINAL").font(.caption2.weight(.black)).tracking(1).foregroundStyle(.yellow); Text(bowlScore.map { "\($0) POINTS" } ?? "\(bowlResultsCount)/25 BOWLS FINAL").font(.title2.weight(.black)) }; Spacer(); Image(systemName: bowlScore == nil ? "clock.badge.checkmark" : "checkmark.seal.fill").font(.title).foregroundStyle(bowlScore == nil ? .yellow : .green) }.padding(15).background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).stroke(.yellow.opacity(0.35))) }
     private func metric(_ label: String, _ value: String, _ color: Color) -> some View { VStack { Text(value).font(.title3.weight(.black)).foregroundStyle(color); Text(label).font(.system(size: 7, weight: .black)).tracking(1).foregroundStyle(.white.opacity(0.44)) }.frame(maxWidth: .infinity).padding(.vertical, 12).background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(color.opacity(0.28))) }
 
@@ -295,7 +298,7 @@ private struct BowlManiaView: View {
                         .font(.system(size: 7, weight: .black)).tracking(1).foregroundStyle(selected == nil ? .white.opacity(0.38) : .green)
                 }
                 Spacer()
-                points(game, accent: accent)
+                Text(lines[game.id] ?? (oddsUnavailable ? "Odds unavailable" : "Line pending")).font(.caption2)
             }
 
             HStack(spacing: 7) {
@@ -309,7 +312,7 @@ private struct BowlManiaView: View {
 
             HStack(spacing: 7) {
                 Image(systemName: locked ? "lock.fill" : "scope").foregroundStyle(selected == nil ? .gray : accent)
-                Text(selected.map { "\($0.uppercased()) CARRIES \(allocations[game.id] ?? 0) CONFIDENCE ROUNDS" } ?? "SELECT A SIDE. THEN ARM THE CONFIDENCE MAGAZINE.")
+                Text(selected?.uppercased() ?? "SELECT A TEAM")
                     .font(.system(size: 8, weight: .black)).tracking(0.5).lineLimit(2)
                 Spacer()
             }.foregroundStyle(.white.opacity(0.55)).padding(9).background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 9))
@@ -326,16 +329,6 @@ private struct BowlManiaView: View {
         .shadow(color: selected == nil ? .clear : accent.opacity(0.18), radius: 16)
     }
 
-    private func points(_ game: CfbBowlGame, accent: Color) -> some View {
-        VStack(spacing: 4) {
-            Text("CONFIDENCE").font(.system(size: 6, weight: .black)).tracking(1).foregroundStyle(.white.opacity(0.42))
-            HStack(spacing: 5) {
-                Button { adjust(game.id, -1) } label: { Image(systemName: "minus").frame(width: 30, height: 30).background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 7)) }.disabled(locked || (allocations[game.id] ?? 1) <= 1)
-                Text("\(allocations[game.id] ?? 0)").font(.title3.weight(.black)).foregroundStyle(accent).frame(minWidth: 24)
-                Button { adjust(game.id, 1) } label: { Image(systemName: "plus").frame(width: 30, height: 30).background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 7)) }.disabled(locked || remaining <= 0)
-            }.buttonStyle(.plain)
-        }.padding(7).background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.34)))
-    }
     private func pickButton(_ team: String, _ game: CfbBowlGame, side: String, accent: Color) -> some View {
         let selected = picks[game.id] == team
         return Button { picks[game.id] = team } label: {
@@ -347,8 +340,7 @@ private struct BowlManiaView: View {
                 .overlay(RoundedRectangle(cornerRadius: 11).stroke(selected ? accent : .white.opacity(0.11)))
         }.buttonStyle(.plain).disabled(locked)
     }
-    private var lockControl: some View { Button { Task { await lockBoard() } } label: { Text(locked ? "BOWL BOARD LOCKED" : saving ? "SEALING BOWL BOARD…" : ready ? "LOCK BOWL BOARD" : loading ? "RECOVERING BOWL BOARD…" : picks.count < 25 ? "PICK \(25-picks.count) MORE BOWLS" : "ALLOCATE ALL 100 POINTS").font(.headline.weight(.black)).frame(maxWidth: .infinity).padding(16).foregroundStyle(.black).background(ready || locked ? Color.yellow : Color.gray, in: RoundedRectangle(cornerRadius: 14)) }.buttonStyle(.plain).disabled(!ready || locked || saving || loading) }
-    private func adjust(_ id: String, _ delta: Int) { allocations[id] = max(1, (allocations[id] ?? 1) + delta) }
+    private var lockControl: some View { Button { Task { await lockBoard() } } label: { Text(locked ? "BOWL BOARD LOCKED" : saving ? "SEALING BOWL BOARD…" : ready ? "LOCK BOWL BOARD" : loading ? "RECOVERING BOWL BOARD…" : "COMPLETE YOUR 25 PICKS").font(.headline.weight(.black)).frame(maxWidth: .infinity).padding(16).foregroundStyle(.black).background(ready || locked ? Color.yellow : Color.gray, in: RoundedRectangle(cornerRadius: 14)) }.buttonStyle(.plain).disabled(!ready || locked || saving || loading) }
 
 
     @MainActor private func loadEntry() async {
@@ -370,15 +362,18 @@ private struct BowlManiaView: View {
                 error = "The commissioner has not published this season’s Bowl Mania and CFP field yet."
                 return
             }
-            if allocations.isEmpty { allocations = Dictionary(uniqueKeysWithValues: games.map { ($0.id, 4) }) }
             if let entry {
                 if !entry.bowlPicks.isEmpty { picks = entry.bowlPicks }
-                if !entry.bowlAllocations.isEmpty { allocations = entry.bowlAllocations }
                 deadHand = entry.deadHand
                 locked = entry.bowlLockedAt != nil
                 bowlScore = entry.bowlScore
             }
             bowlResultsCount = results?.bowlResults.count ?? 0
+            loading = false
+            do {
+                lines = try await SupabaseAPI.bowlLines(token: token, leagueId: membership.leagueId, seasonKey: seasonKey)
+                oddsUnavailable = false
+            } catch { oddsUnavailable = true }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -390,11 +385,10 @@ private struct BowlManiaView: View {
         let selectedPicks = useDeadHand ? Dictionary(uniqueKeysWithValues: games.enumerated().map { index, game in
             (game.id, index.isMultiple(of: 2) ? game.away : game.home)
         }) : picks
-        let selectedAllocations = useDeadHand ? Dictionary(uniqueKeysWithValues: games.map { ($0.id, 4) }) : allocations
+        let selectedAllocations = Dictionary(uniqueKeysWithValues: games.map { ($0.id, 4) })
         do {
             let entry = try await SupabaseAPI.lockCfbBowlBoard(token: token, leagueId: membership.leagueId, seasonKey: seasonKey, picks: selectedPicks, allocations: selectedAllocations, deadHand: useDeadHand)
             picks = entry.bowlPicks
-            allocations = entry.bowlAllocations
             deadHand = entry.deadHand
             locked = entry.bowlLockedAt != nil
         } catch {
@@ -426,7 +420,7 @@ private struct CfbPostseasonResultsDeskView: View {
     @State private var saving = false
     @State private var error: String?
 
-    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) }
+    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) - (Calendar.current.component(.month, from: Date()) < 7 ? 1 : 0) }
     private var changed: Bool { Set(bowlResults.keys) != savedBowlKeys || Set(cfpResults.keys) != savedCfpKeys }
     private var playoffGames: [CfbResultGame] {
         guard seeds.count == 12 else { return [] }
@@ -458,7 +452,11 @@ private struct CfbPostseasonResultsDeskView: View {
                     if loading { ProgressView("Opening official ledger…").tint(.cyan).frame(maxWidth: .infinity).padding(35) }
                     else {
                         HStack(spacing: 8) { deskTab(.marquee,"MARQUEE 15",.yellow); deskTab(.sicko,"SICKO 10",.green) }
-                        ForEach(games.filter { $0.tier == tier }) { game in resultCard(id: game.id, label: game.name, first: game.away, second: game.home, result: bowlResults, savedKeys: savedBowlKeys, isCfp: false) }
+                        ForEach(games.filter { $0.tier == tier }) { game in
+                            BowlFinalForm(game: game, winner: bowlResults[game.id], saving: saving) { away, home in
+                                await recordFinal(game.id, away: away, home: home)
+                            }
+                        }
                         VStack(alignment: .leading, spacing: 12) {
                             Text("ROAD THROUGH THE CFP").font(.headline.weight(.black)).foregroundStyle(.cyan)
                             Text("1 · 2 · 4 · 8 POINTS BY ROUND").font(.caption2.weight(.black)).tracking(1.2).foregroundStyle(.white.opacity(0.42))
@@ -472,6 +470,17 @@ private struct CfbPostseasonResultsDeskView: View {
                 }.padding(16).padding(.bottom, 40)
             }
         }.navigationTitle("Results Desk").navigationBarTitleDisplayMode(.inline).preferredColorScheme(.dark).task { await load() }
+    }
+
+    @MainActor private func recordFinal(_ id: String, away: Int, home: Int) async {
+        guard let token = auth.token, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            bowlResults[id] = try await SupabaseAPI.recordBowlFinal(token: token, leagueId: membership.leagueId, seasonKey: seasonKey, gameId: id, away: away, home: home)
+            savedBowlKeys.insert(id)
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 
     private func deskTab(_ value: CfbBowlTier, _ title: String, _ color: Color) -> some View { Button { tier=value } label: { Text(title).font(.caption.weight(.black)).frame(maxWidth:.infinity).padding(13).foregroundStyle(tier==value ? .black:.white).background(tier==value ? color:.black.opacity(0.7),in:RoundedRectangle(cornerRadius:11)) }.buttonStyle(.plain) }
@@ -521,7 +530,7 @@ private struct CfbPlayoffBracketView: View {
     @State private var foundryStandings: [FoundryCfbPostseasonStanding] = []
     private let order = ["r1a","r1b","r1c","r1d","q1","q2","q3","q4","s1","s2","final"]
     private var complete: Bool { order.allSatisfy { picks[$0] != nil } }
-    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) }
+    private var seasonKey: Int { Calendar.current.component(.year, from: Date()) - (Calendar.current.component(.month, from: Date()) < 7 ? 1 : 0) }
     private var championshipTrophyAsset: String {
         switch membership.leagues.championshipTrophyId {
         case "golden_gut": "GoldenGutArtifact"
@@ -653,4 +662,31 @@ private struct CfbPlayoffBracketView: View {
         saving = false
     }
 
+}
+
+private struct BowlFinalForm: View {
+    let game: CfbBowlGame
+    let winner: String?
+    let saving: Bool
+    let record: (Int, Int) async -> Void
+    @State private var away = ""
+    @State private var home = ""
+    @State private var confirm = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(game.name).font(.headline)
+            if let winner { Text(winner == "PUSH" ? "Push" : "\(winner) covered") }
+            else {
+                HStack { Text(game.away); Spacer(); TextField("Score", text: $away).keyboardType(.numberPad).frame(width: 60) }
+                HStack { Text(game.home); Spacer(); TextField("Score", text: $home).keyboardType(.numberPad).frame(width: 60) }
+                Button("Record final score") { confirm = true }
+                    .disabled(saving || !(0...999).contains(Int(away) ?? -1) || !(0...999).contains(Int(home) ?? -1))
+                    .alert("Record this permanent final?", isPresented: $confirm) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("Record") { if let a = Int(away), let h = Int(home) { Task { await record(a, h) } } }
+                    } message: { Text("\(game.away) \(away), \(game.home) \(home)") }
+            }
+        }.padding(12)
+    }
 }

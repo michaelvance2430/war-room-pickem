@@ -50,7 +50,7 @@ assert.match(component, /I HAVE SEEN THE DAMAGE/);
 assert.match(component, /shareNuclearBoard/);
 assert.match(component, /WarRoomArsenalIcon/);
 assert.match(component, /min-h-12/);
-assert.match(component, /min-h-11 min-w-11/);
+assert.doesNotMatch(component, /onClick=\{\(\) => adjust/);
 assert.doesNotMatch(component, /supabase|fetch\(|\/api\//);
 
 console.log("CFB Act III UI verified: phone tap targets · local-only Bowl Board · 100-point lock · Sicko results · CFP handoff");

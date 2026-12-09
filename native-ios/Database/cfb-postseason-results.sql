@@ -36,8 +36,13 @@ begin
     raise exception 'Recorded postseason winners are permanent';
   end if;
   if exists(select 1 from jsonb_each_text(new.bowl_results) r where not exists(
-    select 1 from jsonb_array_elements(v_slate.bowl_games) g where g->>'id'=r.key and r.value in (g->>'away',g->>'home')
+    select 1 from jsonb_array_elements(v_slate.bowl_games) g where g->>'id'=r.key and r.value in (g->>'away',g->>'home','PUSH')
   )) then raise exception 'Invalid bowl result'; end if;
+  if new.season_key >= 2026 and not exists(select from public.leagues where id=new.league_id and mode='foundry')
+    and exists(select from jsonb_each_text(new.bowl_results) r where not exists(
+      select from public.cfb_bowl_finals f where f.league_id=new.league_id and f.season_key=new.season_key
+      and f.game_id=r.key and f.covering_team=r.value)) then
+    raise exception 'Enter the final scores to grade the frozen bowl spread'; end if;
   if exists(select 1 from jsonb_object_keys(new.cfp_results) k where k not in ('r1a','r1b','r1c','r1d','q1','q2','q3','q4','s1','s2','final')) then
     raise exception 'Invalid CFP game id';
   end if;
@@ -57,10 +62,10 @@ begin
   select count(*) into v_bowl_count from jsonb_object_keys(new.bowl_results);
   select count(*) into v_cfp_count from jsonb_object_keys(new.cfp_results);
   update public.cfb_postseason_entries e set bowl_score=case when v_bowl_count=25 then
-    case when e.dead_hand then case when coalesce((select sum((e.bowl_allocations->>r.key)::integer) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0)>=60
-      then round(coalesce((select sum((e.bowl_allocations->>r.key)::integer) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0)*1.5)::integer
-      else round(coalesce((select sum((e.bowl_allocations->>r.key)::integer) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0)*0.5)::integer end
-    else coalesce((select sum((e.bowl_allocations->>r.key)::integer) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0) end else null end,
+    case when e.dead_hand then case when coalesce((select sum(case when e.season_key >= 2026 then 4 else (e.bowl_allocations->>r.key)::integer end) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0)>=60
+      then round(coalesce((select sum(case when e.season_key >= 2026 then 4 else (e.bowl_allocations->>r.key)::integer end) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0)*1.5)::integer
+      else round(coalesce((select sum(case when e.season_key >= 2026 then 4 else (e.bowl_allocations->>r.key)::integer end) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0)*0.5)::integer end
+    else coalesce((select sum(case when e.season_key >= 2026 then 4 else (e.bowl_allocations->>r.key)::integer end) from jsonb_each_text(new.bowl_results) r where e.bowl_picks->>r.key=r.value),0) end else null end,
     cfp_score=case when v_cfp_count=11 then coalesce((select sum(case when r.key like 'r1%' then 1 when r.key like 'q%' then 2 when r.key like 's%' then 4 when r.key='final' then 8 else 0 end) from jsonb_each_text(new.cfp_results) r where e.cfp_picks->>r.key=r.value),0) else null end,
     updated_at=now()
   where e.league_id=new.league_id and e.season_key=new.season_key;

@@ -81,7 +81,7 @@ export default function FoundryCfbActThree({ seasonWeek = 16, postseasonWeek = 1
     try {
       const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") as SavedLab | null;
       if (parsed?.allocations && parsed?.picks && ["board", "locked", "results", "cfp"].includes(parsed.stage)) {
-        setLab(parsed);
+        setLab({ ...parsed, allocations: DEFAULT_ALLOCATIONS });
       }
     } catch { /* isolated preview resets safely */ }
     setHydrated(true);
@@ -95,8 +95,6 @@ export default function FoundryCfbActThree({ seasonWeek = 16, postseasonWeek = 1
     return () => window.clearInterval(timer);
   }, [lab.nuclear?.active, lab.stage]);
 
-  const total = BOARD.games.reduce((sum, game) => sum + (lab.allocations[game.id] || 0), 0);
-  const remaining = 100 - total;
   const errors = validateCfbBowlAllocation(BOARD, lab.allocations);
   const pickedCount = BOARD.games.filter((game) => !!lab.picks[game.id]).length;
   const visible = tier === "marquee" ? BOARD.marquee : BOARD.sicko;
@@ -110,13 +108,6 @@ export default function FoundryCfbActThree({ seasonWeek = 16, postseasonWeek = 1
   const sickoIds = new Set(cfbSickoGameIds(BOARD));
   const sickoCorrect = correctIds.filter((id) => sickoIds.has(id)).length;
 
-  function adjust(id: string, delta: number) {
-    if (lab.stage !== "board") return;
-    setLab((current) => ({
-      ...current,
-      allocations: { ...current.allocations, [id]: Math.max(1, (current.allocations[id] || 1) + delta) },
-    }));
-  }
   function choose(id: string, team: string) {
     if (lab.stage !== "board") return;
     setLab((current) => ({ ...current, picks: { ...current.picks, [id]: team } }));
@@ -127,17 +118,12 @@ export default function FoundryCfbActThree({ seasonWeek = 16, postseasonWeek = 1
     window.requestAnimationFrame(() => document.getElementById("bowl-tier-top")?.scrollIntoView({ behavior: "smooth", block: "start" }));
   }
   function detonate() {
-    const allocations: Record<string, number> = {};
+    const allocations = DEFAULT_ALLOCATIONS;
     const picks: Record<string, string> = {};
-    let remainingPoints = 100;
-    BOARD.games.forEach((game, index) => {
+    BOARD.games.forEach((game) => {
       const fixture = BY_ID.get(game.id)!;
       const seed = [...game.id].reduce((sum, char) => sum + char.charCodeAt(0), 0) + Date.now();
       picks[game.id] = seed % 2 === 0 ? fixture.away : fixture.home;
-      const gamesLeft = BOARD.games.length - index;
-      const points = gamesLeft === 1 ? remainingPoints : Math.max(1, Math.min(9, 1 + (seed % Math.max(1, Math.min(9, remainingPoints - (gamesLeft - 1))))));
-      allocations[game.id] = points;
-      remainingPoints -= points;
     });
     setTier("marquee");
     setReviewedTiers(new Set(["marquee"]));
@@ -175,10 +161,8 @@ export default function FoundryCfbActThree({ seasonWeek = 16, postseasonWeek = 1
     <header className="rounded-2xl border border-amber-300/40 bg-[radial-gradient(circle_at_top_right,rgba(251,191,36,.18),transparent_45%)] p-4">
       <p className="text-[9px] font-black uppercase tracking-[.2em] text-amber-300">CFB Phase III · Foundry only · no cloud writes</p>
       <h3 className="mt-1 text-2xl font-black">Bowl Mania</h3>
-      <p className="mt-2 text-xs leading-relaxed text-muted">Fifteen bowls you want to pick. Ten bowls you have no business knowing. Every bowl starts at 4 points—remove points from one before adding them somewhere else. Put all 100 points on the board.</p>
+      <p className="mt-2 text-xs leading-relaxed text-muted">Fifteen bowls you want to pick. Ten bowls you have no business knowing. Each correct bowl pick earns four points.</p>
       <div className="mt-4 grid grid-cols-3 gap-2">
-        <Metric label="Allocated" value={String(total)} />
-        <Metric label="Remaining" value={String(remaining)} alert={remaining !== 0} />
         <Metric label="Picks" value={`${pickedCount}/25`} alert={pickedCount !== 25} />
       </div>
     </header>
@@ -194,7 +178,7 @@ export default function FoundryCfbActThree({ seasonWeek = 16, postseasonWeek = 1
         const fixture = BY_ID.get(game.id)!;
         const locked = lab.stage === "locked";
         return <article key={game.id} className={`rounded-2xl border p-3 ${tier === "sicko" ? "border-lime-300/25 bg-lime-950/10" : "border-amber-300/25 bg-card"}`}>
-          <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className={`text-[8px] font-black uppercase tracking-[.16em] ${tier === "sicko" ? "text-lime-300" : "text-amber-300"}`}>{tier === "sicko" ? `Sicko file ${index + 1}` : `Marquee ${index + 1}`}</p><h4 className="truncate text-sm font-black">{game.name}</h4></div><div className="flex shrink-0 items-center gap-1"><button type="button" disabled={locked || lab.allocations[game.id] <= 1} onClick={() => adjust(game.id, -1)} className="min-h-11 min-w-11 rounded-lg border border-border text-lg font-black disabled:opacity-30" aria-label={`Remove one point from ${game.name}`}>−</button><strong className="min-w-9 text-center text-xl">{lab.allocations[game.id]}</strong><button type="button" disabled={locked || remaining <= 0} onClick={() => adjust(game.id, 1)} className="min-h-11 min-w-11 rounded-lg border border-border text-lg font-black disabled:opacity-30" aria-label={`Add one point to ${game.name}`}>+</button></div></div>
+          <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className={`text-[8px] font-black uppercase tracking-[.16em] ${tier === "sicko" ? "text-lime-300" : "text-amber-300"}`}>{tier === "sicko" ? `Sicko file ${index + 1}` : `Marquee ${index + 1}`}</p><h4 className="truncate text-sm font-black">{game.name}</h4></div></div>
           <div className="mt-3 grid grid-cols-2 gap-2">{[fixture.away, fixture.home].map((team) => <button key={team} type="button" disabled={locked} onClick={() => choose(game.id, team)} className={`min-h-12 rounded-xl border px-2 text-left text-[11px] font-bold disabled:opacity-80 ${lab.picks[game.id] === team ? "border-primary bg-primary text-black" : "border-border"}`}>{team}</button>)}</div>
         </article>;
       })}</div>
@@ -202,10 +186,9 @@ export default function FoundryCfbActThree({ seasonWeek = 16, postseasonWeek = 1
         {tier === "marquee" ? <button type="button" onClick={() => moveTier("sicko")} className="col-span-2 min-h-14 rounded-2xl bg-lime-300 text-sm font-black text-lime-950 shadow-[0_0_24px_rgba(190,242,100,.18)]">NEXT: THE SICKO 10 →</button> : <><button type="button" onClick={() => moveTier("marquee")} className="min-h-12 rounded-xl border border-amber-300/35 text-xs font-black text-amber-200">← MARQUEE 15</button><div className="flex min-h-12 items-center justify-center rounded-xl border border-lime-300/25 bg-lime-300/10 px-2 text-center text-[9px] font-black text-lime-200">SICKO FILES COMPLETE · {pickedCount}/25 TOTAL</div></>}
       </div>
       <div className="sticky bottom-3 z-20 rounded-2xl border border-amber-300/50 bg-black/95 p-3 shadow-2xl backdrop-blur">
-        {errors.length > 0 && lab.stage === "board" ? <p className="mb-2 text-[10px] font-bold text-amber-200">{remaining > 0 ? `${remaining} points still need orders.` : remaining < 0 ? `${Math.abs(remaining)} points over budget.` : errors[0]}</p> : <p className="mb-2 text-[10px] font-bold text-emerald-300">All 100 points assigned. Bowl Board ready.</p>}
         {lab.stage === "board" ? <button type="button" disabled={errors.length > 0 || pickedCount !== 25} onClick={() => setLab((current) => ({ ...current, stage: "locked" }))} className="min-h-12 w-full rounded-xl bg-amber-300 text-sm font-black text-black disabled:opacity-35">{pickedCount !== 25 ? `Pick ${25 - pickedCount} More Bowl${25 - pickedCount === 1 ? "" : "s"}` : "Lock Bowl Board"}</button> : lab.nuclear?.active ? (!lab.nuclear.acknowledged ? <button type="button" disabled={!reviewedTiers.has("marquee") || !reviewedTiers.has("sicko")} onClick={() => setLab((current) => ({ ...current, nuclear: current.nuclear ? { ...current.nuclear, acknowledged: true } : undefined }))} className="min-h-12 w-full rounded-xl bg-red-600 text-xs font-black text-white disabled:opacity-35">{reviewedTiers.has("marquee") && reviewedTiers.has("sicko") ? "I HAVE SEEN THE DAMAGE" : "REVIEW MARQUEE + SICKO FILES"}</button> : <button type="button" onClick={() => setLab((current) => ({ ...current, stage: "results" }))} className="min-h-12 w-full rounded-xl bg-red-600 text-xs font-black text-white">Sim Dead Hand Fallout</button>) : <div className="grid grid-cols-2 gap-2"><button type="button" onClick={() => setLab((current) => ({ ...current, stage: "board" }))} className="min-h-12 rounded-xl border border-border text-xs font-bold">Unlock Preview</button><button type="button" onClick={() => setLab((current) => ({ ...current, stage: "results" }))} className="min-h-12 rounded-xl bg-emerald-300 text-xs font-black text-emerald-950">Sim Bowl Results</button></div>}
       </div>
-      {nuclearWarning && <div className="fixed inset-0 z-[100] flex items-end justify-center bg-red-950/90 p-4 backdrop-blur-sm sm:items-center" role="dialog" aria-modal="true"><section className="w-full max-w-md rounded-3xl border-2 border-red-500 bg-[repeating-linear-gradient(135deg,#220303_0,#220303_16px,#050505_16px,#050505_32px)] p-5 text-center shadow-[0_0_90px_rgba(239,68,68,.5)]"><p className="text-5xl">☢️</p><p className="mt-3 text-[10px] font-black uppercase tracking-[.24em] text-red-300">Critical system override</p><h3 className="mt-2 text-2xl font-black">THIS IS NOT YOUR UNCLE&apos;S NUCLEAR BUTTON</h3><p className="mt-3 text-sm leading-relaxed text-white/70">Tactical Nukes reward conviction. Dead Hand removes you from the chain of command. The machine chooses all 25 winners, spends all 100 points, and locks the board permanently.</p><p className="mt-3 text-xs font-black text-orange-300">60+ RAW: 1.5× DAMAGE · BELOW 60: SCORE CUT IN HALF</p><p className="mt-2 text-xs font-black text-red-300">HISTORY DOES NOT HAVE AN UNDO BUTTON.</p><div className="mt-5 grid grid-cols-2 gap-2"><button type="button" onClick={() => setNuclearWarning(false)} className="min-h-12 rounded-xl border border-white/25 text-xs font-bold">Retain free will</button><button type="button" onClick={detonate} className="min-h-12 rounded-xl bg-red-600 text-xs font-black text-white shadow-[0_0_25px_rgba(239,68,68,.5)]">REMOVE ME FROM COMMAND</button></div></section></div>}
+      {nuclearWarning && <div className="fixed inset-0 z-[100] flex items-end justify-center bg-red-950/90 p-4 backdrop-blur-sm sm:items-center" role="dialog" aria-modal="true"><section className="w-full max-w-md rounded-3xl border-2 border-red-500 bg-[repeating-linear-gradient(135deg,#220303_0,#220303_16px,#050505_16px,#050505_32px)] p-5 text-center shadow-[0_0_90px_rgba(239,68,68,.5)]"><p className="text-5xl">☢️</p><p className="mt-3 text-[10px] font-black uppercase tracking-[.24em] text-red-300">Critical system override</p><h3 className="mt-2 text-2xl font-black">THIS IS NOT YOUR UNCLE&apos;S NUCLEAR BUTTON</h3><p className="mt-3 text-sm leading-relaxed text-white/70">Tactical Nukes reward conviction. Dead Hand removes you from the chain of command. The machine chooses all 25 winners, and locks the board permanently.</p><p className="mt-3 text-xs font-black text-orange-300">60+ RAW: 1.5× DAMAGE · BELOW 60: SCORE CUT IN HALF</p><p className="mt-2 text-xs font-black text-red-300">HISTORY DOES NOT HAVE AN UNDO BUTTON.</p><div className="mt-5 grid grid-cols-2 gap-2"><button type="button" onClick={() => setNuclearWarning(false)} className="min-h-12 rounded-xl border border-white/25 text-xs font-bold">Retain free will</button><button type="button" onClick={detonate} className="min-h-12 rounded-xl bg-red-600 text-xs font-black text-white shadow-[0_0_25px_rgba(239,68,68,.5)]">REMOVE ME FROM COMMAND</button></div></section></div>}
     </>}
   </section>;
 }
