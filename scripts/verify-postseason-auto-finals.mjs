@@ -1,0 +1,20 @@
+import assert from "node:assert/strict";
+import { findFinal } from "../supabase/functions/cfb-postseason-finals/matching.ts";
+import { bowlPoints, cfpPoints } from "../src/lib/postseason/cfb-running-score.ts";
+const kickoff = "2026-12-22T20:00:00Z";
+const comp = {status:{type:{name:"STATUS_FINAL",completed:true}},notes:[{headline:"College Football Playoff First Round"}],
+  competitors:[{team:{location:"Texas"},score:"24"},{team:{location:"Miami"},score:"27"}]};
+const event = {date:kickoff,season:{year:2026,type:3},competitions:[comp]};
+const match = (events,game) => findFinal(events,2026,"Miami (FL)","Texas",game);
+assert.deepEqual(match([event],{kickoff}),{first:27,second:24,winner:"Miami (FL)"});
+assert.equal(match([event],{round:"first round"}).winner,"Miami (FL)");
+assert.equal(match([event],{round:"quarterfinal"}),undefined);
+assert.equal(match([event,event],{kickoff}),undefined);
+assert.equal(match([{...event,season:{year:2025,type:3}}],{kickoff}),undefined);
+assert.equal(match([{...event,date:"2026-12-29"}],{kickoff}),undefined);
+assert.equal(match([{...event,competitions:[{...comp,status:{type:{name:"STATUS_IN_PROGRESS",completed:false}}}]}],{kickoff}),undefined);
+assert.equal(bowlPoints({a:"Texas",b:"Miami"},{a:"Texas",b:"PUSH",c:"BYU"},false,false),4);
+assert.equal(bowlPoints({a:"Texas"},{a:"Texas"},true,false),4);
+assert.equal(bowlPoints({a:"Texas"},{a:"Texas"},true,true),2);
+assert.equal(cfpPoints({r1a:"A",q1:"B",s1:"C",final:"D"},{r1a:"A",q1:"B",s1:"C",final:"D"}),15);
+console.log("Postseason final matching and running scores passed");

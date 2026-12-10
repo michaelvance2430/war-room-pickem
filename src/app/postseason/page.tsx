@@ -8,12 +8,16 @@ import {
   CFB_CFP_GAME_ORDER,
   cfpMatchups,
   loadCfbPostseasonSlate,
+  loadCfbPostseasonResults,
+  type CfbPostseasonResults,
   loadMyCfbPostseasonEntry,
   sanitizeCfpPicks,
   saveMyCfbPostseasonEntry,
   type CfbPostseasonEntry,
   type CfbPostseasonSlate,
 } from "@/lib/postseason/cfb-cloud";
+
+import { bowlPoints, cfpPoints } from "@/lib/postseason/cfb-running-score";
 
 type Tab = "bowls" | "cfp";
 
@@ -80,6 +84,27 @@ export default function CfbPostseasonPage() {
     }
     void loadLines().catch(() => { if (!controller.signal.aborted) setOddsError(true); });
     return () => controller.abort();
+  }, [slate]);
+
+  const [results, setResults] = useState<CfbPostseasonResults | null>(null);
+  const [resultsDelayed, setResultsDelayed] = useState(false);
+  useEffect(() => {
+    if (!slate) return;
+    let active = true;
+    let pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const next = await loadCfbPostseasonResults(slate.seasonKey);
+        if (active) { setResults(next); setResultsDelayed(false); }
+      } catch { if (active) setResultsDelayed(true); }
+      finally { pending = false; }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 60000);
+    window.addEventListener("focus", refresh);
+    return () => { active = false; clearInterval(timer); window.removeEventListener("focus", refresh); };
   }, [slate]);
 
   const games = slate?.bowlGames.filter(game => game.tier === tier) ?? [];
@@ -171,8 +196,12 @@ export default function CfbPostseasonPage() {
       {error && <p className="mt-4 rounded-xl border border-danger/40 bg-danger/10 p-3 text-sm text-danger">{error}</p>}
       {notice && <p className="mt-4 rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm text-primary">{notice}</p>}
 
+      {resultsDelayed && <p role="status">Score updates delayed. Retrying automatically.</p>}
       {tab === "bowls" && (
         <section className="mt-4 space-y-3">
+          {results && <Score label={`Bowl points · ${Object.keys(results.bowlResults).length} of ${slate.bowlGames.length} final`}
+            value={bowlPoints(confirmed,results.bowlResults,!!entry?.deadHand,Object.keys(results.bowlResults).length === slate.bowlGames.length)} />}
+          {entry?.deadHand && <p className="text-xs text-muted">The Dead Hand multiplier applies after the last bowl.</p>}
           <nav aria-label="Bowl groups" className="grid grid-cols-2 gap-2">
             {(["marquee","sicko"] as const).map(group => <button key={group} type="button" aria-pressed={tier === group}
               onClick={() => setTier(group)} className={`min-h-12 rounded-xl border font-bold capitalize ${tier === group ? "border-primary text-primary" : "border-border"}`}>
@@ -201,18 +230,20 @@ export default function CfbPostseasonPage() {
               {busy ? "Saving…" : "Confirm picks"}
             </button>
           </div>
-          {entry?.bowlScore != null && <Score label="Bowl score" value={entry.bowlScore} />}
+
         </section>
       )}
 
       {tab === "cfp" && (
         <section className="mt-4 space-y-4">
+          {results && <Score label={`CFP points · ${Object.keys(results.cfpResults).length} of 11 final`}
+            value={cfpPoints(entry?.cfpPicks ?? {},results.cfpResults)} />}
           {(["First Round", "Quarterfinals", "Semifinals", "National Championship"] as const).map((round, roundIndex) => {
             const ids = roundIndex === 0 ? CFB_CFP_GAME_ORDER.slice(0, 4) : roundIndex === 1 ? CFB_CFP_GAME_ORDER.slice(4, 8) : roundIndex === 2 ? CFB_CFP_GAME_ORDER.slice(8, 10) : CFB_CFP_GAME_ORDER.slice(10);
             return <div key={round}><h2 className="mb-2 text-xs font-black uppercase tracking-[.16em] text-sky-300">{round}</h2><div className="grid gap-3 sm:grid-cols-2">{ids.map((id) => <article key={id} className="overflow-hidden rounded-xl border border-sky-300/25 bg-card">{cfpGames[id].map((team) => <button key={team} type="button" disabled={cfpLocked || team === "TBD"} onClick={() => chooseCfp(id, team)} className={`block min-h-12 w-full border-b border-border px-3 text-left text-xs font-bold last:border-0 disabled:opacity-35 ${cfpPicks[id] === team ? "bg-sky-300 text-sky-950" : ""}`}>{team}</button>)}</article>)}</div></div>;
           })}
           <SaveBar busy={busy} locked={cfpLocked} ready={cfpReady} onSave={() => void persist(null)} onLock={() => void persist("cfp")} label="CFP Bracket" />
-          {entry?.cfpScore != null && <Score label="CFP score" value={entry.cfpScore} />}
+
         </section>
       )}
     </main>

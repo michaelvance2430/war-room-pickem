@@ -164,7 +164,7 @@ export default function PostseasonOpsPage() {
       <header className="rounded-2xl border border-amber-300/35 bg-amber-300/5 p-4">
         <p className="text-[9px] font-black uppercase tracking-[.2em] text-amber-300">Commissioner · CFB postseason</p>
         <h1 className="mt-1 text-3xl font-black">Postseason Operations</h1>
-        <p className="mt-2 text-xs leading-relaxed text-muted">Publish one shared field, then record final winners. Every recorded result is permanent and automatically rescales league entries.</p>
+        <p className="mt-2 text-xs leading-relaxed text-muted">Bowl finals and CFP winners update automatically. If a game is missing from the feed, you can record its final here. Recorded results are permanent.</p>
         <Link href="/postseason" className="mt-3 inline-flex min-h-11 items-center rounded-xl border border-border px-4 text-xs font-bold">View player postseason</Link>
       </header>
 
