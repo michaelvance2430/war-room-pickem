@@ -23,6 +23,15 @@ export default function CfbPostseasonPage() {
   const [tab, setTab] = useState<Tab>("bowls");
   const [picks, setPicks] = useState<Record<string, string>>({});
   const [lines, setLines] = useState<Record<string, string>>({});
+  const [kickoffs, setKickoffs] = useState<Record<string, string>>({});
+  const [tier, setTier] = useState<"marquee" | "sicko">("marquee");
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const refresh = () => setNow(Date.now());
+    const timer = window.setInterval(refresh, 1000);
+    window.addEventListener("focus", refresh);
+    return () => { clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, []);
   const [oddsError, setOddsError] = useState(false);
   const [cfpPicks, setCfpPicks] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -39,6 +48,8 @@ export default function CfbPostseasonPage() {
         if (cancelled) return;
         setSlate(nextSlate);
         setEntry(nextEntry);
+        setConfirmed(nextEntry?.bowlPicks || {});
+        setSubmitted(!!nextEntry?.bowlLockedAt);
         setPicks(nextEntry?.bowlPicks || {});
         setCfpPicks(nextEntry?.cfpPicks || {});
       })
@@ -56,17 +67,44 @@ export default function CfbPostseasonPage() {
         p_league_id: slate.leagueId, p_season_key: slate.seasonKey,
       }).abortSignal(controller.signal);
       if (error) throw error;
-      if (!controller.signal.aborted) setLines(result);
+      const schedule = await createClient().from("cfb_bowl_lines")
+        .select("game_id,away,home,kickoff").eq("league_id", slate.leagueId)
+        .eq("season_key", slate.seasonKey).abortSignal(controller.signal);
+      if (schedule.error) throw schedule.error;
+      if (!controller.signal.aborted) {
+        setLines(result);
+        setKickoffs(Object.fromEntries(schedule.data.filter(row => slate.bowlGames.some(game =>
+          game.id === row.game_id && game.away === row.away && game.home === row.home
+        )).map(row => [row.game_id, row.kickoff])));
+      }
     }
     void loadLines().catch(() => { if (!controller.signal.aborted) setOddsError(true); });
     return () => controller.abort();
   }, [slate]);
 
-  const pickedBowls = slate?.bowlGames.filter(game => [game.away, game.home].includes(picks[game.id])).length || 0;
-  const bowlReady = slate?.bowlGames.length === 25 && pickedBowls === 25;
+  const games = slate?.bowlGames.filter(game => game.tier === tier) ?? [];
+  const [confirmed, setConfirmed] = useState<Record<string, string>>({});
+  const [submitted, setSubmitted] = useState(false);
+  const changes = Object.fromEntries(games.filter(game => Date.parse(kickoffs[game.id]) > now &&
+    picks[game.id] && (!submitted || picks[game.id] !== confirmed[game.id])).map(game => [game.id, picks[game.id]]));
+  async function confirmBowls() {
+    if (!slate || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { data, error } = await createClient().rpc("confirm_cfb_bowl_picks", {
+        p_league_id: slate.leagueId, p_season_key: slate.seasonKey, p_changes: changes,
+      });
+      if (error) throw new Error(error.message);
+      setConfirmed(data);
+      setSubmitted(true);
+      setPicks(current => ({ ...current, ...Object.fromEntries(games.map(game => [game.id, data[game.id]])) }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save picks. Try again.");
+    } finally { setBusy(false); }
+  }
   const cfpGames = useMemo(() => cfpMatchups(slate?.cfpSeeds || [], cfpPicks), [slate?.cfpSeeds, cfpPicks]);
   const cfpReady = CFB_CFP_GAME_ORDER.every((id) => !!cfpPicks[id]);
-  const bowlLocked = !!entry?.bowlLockedAt;
   const cfpLocked = !!entry?.cfpLockedAt;
 
   function chooseCfp(gameId: string, team: string) {
@@ -74,32 +112,26 @@ export default function CfbPostseasonPage() {
     setCfpPicks((current) => sanitizeCfpPicks(slate.cfpSeeds, { ...current, [gameId]: team }));
   }
 
-  async function persist(lock: Tab | null) {
+  async function persist(lock: "cfp" | null) {
     if (!slate || busy) return;
-    if (lock === "bowls" && !bowlReady) {
-      setError("Pick a team in all 25 bowls.");
-      return;
-    }
     if (lock === "cfp" && !cfpReady) {
       setError("Complete all 11 CFP games before locking.");
       return;
     }
-    if (lock && !window.confirm(`Lock your ${lock === "bowls" ? "Bowl Board" : "CFP bracket"}? This cannot be undone.`)) return;
+    if (lock && !window.confirm(`Lock your CFP bracket? This cannot be undone.`)) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     const result = await saveMyCfbPostseasonEntry({
-      bowlPicks: picks,
-      bowlAllocations: entry?.bowlLockedAt ? entry.bowlAllocations : Object.fromEntries(slate.bowlGames.map(game => [game.id, 4])),
       cfpPicks,
-      lockBowl: lock === "bowls",
+      seasonKey: slate.seasonKey,
       lockCfp: lock === "cfp",
     });
     if (!result.ok) setError(result.error || "Save failed.");
     else {
       const refreshed = await loadMyCfbPostseasonEntry();
       setEntry(refreshed);
-      setNotice(lock ? `${lock === "bowls" ? "Bowl Board" : "CFP bracket"} locked.` : "Postseason draft saved.");
+      setNotice(lock ? `CFP bracket locked.` : "Postseason draft saved.");
     }
     setBusy(false);
   }
@@ -123,7 +155,7 @@ export default function CfbPostseasonPage() {
       <header className="rounded-2xl border border-amber-300/35 bg-amber-300/5 p-4">
         <p className="text-[9px] font-black uppercase tracking-[.2em] text-amber-300">CFB Phase III · Cloud certified</p>
         <h1 className="mt-1 text-3xl font-black">Postseason Command</h1>
-        <p className="mt-2 text-xs text-muted">Pick the team that covers the listed spread. Each cover earns four points. A push earns zero. Locked picks cannot be changed.</p>
+        <p className="mt-2 text-xs text-muted">Pick the team that covers the listed spread. Each cover earns four points. A push earns zero. You can change each bowl pick until its own kickoff. Miss a game? You can still pick the rest.</p>
         <div className="mt-3 grid grid-cols-2 gap-2 text-center text-xs font-bold">
           <Link href="/championship" className="rounded-xl border border-primary/35 p-2 text-primary">Championship</Link>
           <Link href="/toilet-bowl" className="rounded-xl border border-toilet/35 p-2 text-toilet">Toilet Bowl</Link>
@@ -132,7 +164,7 @@ export default function CfbPostseasonPage() {
       </header>
 
       <nav className="mt-4 grid grid-cols-2 gap-2" aria-label="Postseason pick sections">
-        <button type="button" onClick={() => setTab("bowls")} className={`min-h-12 rounded-xl border text-sm font-black ${tab === "bowls" ? "border-amber-300 bg-amber-300 text-black" : "border-border"}`}>Bowl Board {bowlLocked ? "✓" : ""}</button>
+        <button type="button" onClick={() => setTab("bowls")} className={`min-h-12 rounded-xl border text-sm font-black ${tab === "bowls" ? "border-amber-300 bg-amber-300 text-black" : "border-border"}`}>Bowl Board</button>
         <button type="button" onClick={() => setTab("cfp")} className={`min-h-12 rounded-xl border text-sm font-black ${tab === "cfp" ? "border-sky-300 bg-sky-300 text-sky-950" : "border-border"}`}>CFP Bracket {cfpLocked ? "✓" : ""}</button>
       </nav>
 
@@ -141,20 +173,34 @@ export default function CfbPostseasonPage() {
 
       {tab === "bowls" && (
         <section className="mt-4 space-y-3">
-          <div className="sticky top-2 z-20 grid grid-cols-2 gap-2 rounded-2xl border border-amber-300/45 bg-black/95 p-3 text-center backdrop-blur">
-            <Metric label="Picks" value={`${pickedBowls}/25`} alert={pickedBowls !== 25} />
-            <Metric label="Status" value={bowlLocked ? "LOCKED" : "OPEN"} />
-          </div>
-          {slate.bowlGames.map((game, index) => (
+          <nav aria-label="Bowl groups" className="grid grid-cols-2 gap-2">
+            {(["marquee","sicko"] as const).map(group => <button key={group} type="button" aria-pressed={tier === group}
+              onClick={() => setTier(group)} className={`min-h-12 rounded-xl border font-bold capitalize ${tier === group ? "border-primary text-primary" : "border-border"}`}>
+              {group} ({slate.bowlGames.filter(game => game.tier === group).length})
+            </button>)}
+          </nav>
+          {games.map((game, index) => {
+            const kickoff = Date.parse(kickoffs[game.id]);
+            const open = kickoff > now && !entry?.deadHand;
+            const selected = open ? picks[game.id] : confirmed[game.id];
+            return (
             <article key={game.id} className={`rounded-2xl border p-3 ${game.tier === "sicko" ? "border-lime-300/30 bg-lime-950/10" : "border-amber-300/25 bg-card"}`}>
               <div className="flex items-start justify-between gap-3">
-                <div><p className="text-[8px] font-black uppercase tracking-wide text-muted">{game.tier === "sicko" ? `Sicko ${index - 14}` : `Marquee ${index + 1}`}</p><h2 className="text-sm font-black">{game.name}</h2></div>
+                <div><p className="text-[8px] font-black uppercase tracking-wide text-muted">{game.tier === "sicko" ? `Sicko ${index + 1}` : `Marquee ${index + 1}`}</p><h2 className="text-sm font-black">{game.name}</h2></div>
                 <span className="text-xs text-muted">{lines[game.id] || (oddsError ? "Odds unavailable" : "Line pending")}</span>
               </div>
-              <div className="mt-3 grid grid-cols-2 gap-2">{[game.away, game.home].map((team) => <button key={team} type="button" disabled={bowlLocked} onClick={() => setPicks((current) => ({ ...current, [game.id]: team }))} className={`min-h-12 rounded-xl border px-2 text-left text-[11px] font-bold disabled:opacity-80 ${picks[game.id] === team ? "border-primary bg-primary text-black" : "border-border"}`}>{team}</button>)}</div>
+              <div className="mt-3 grid grid-cols-2 gap-2">{[game.away, game.home].map((team) => <button key={team} type="button" disabled={!open || busy} aria-pressed={selected === team} onClick={() => setPicks((current) => ({ ...current, [game.id]: team }))} className={`min-h-12 rounded-xl border px-2 text-left text-[11px] font-bold disabled:opacity-80 ${selected === team ? "border-primary bg-primary text-black" : "border-border"}`}>{team}</button>)}</div>
+              <p className="mt-2 text-xs text-muted">{!kickoff ? "Kickoff pending" : `${new Date(kickoff).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZoneName:"short"})} · ${kickoff <= now ? selected ? "Locked at kickoff" : "Missed · 0 points" : entry?.deadHand ? "Dead Hand locked" : "Open"}`}</p>
             </article>
-          ))}
-          <SaveBar busy={busy} locked={bowlLocked} ready={bowlReady} onSave={() => void persist(null)} onLock={() => void persist("bowls")} label="Bowl Board" />
+          );})}
+          <div className="sticky bottom-3 rounded-xl border border-border bg-black p-3">
+            {submitted && games.some(game => confirmed[game.id]) && <p role="status" className="mb-2 text-sm text-primary">Picks locked · {games.filter(game => confirmed[game.id]).length} of {games.length} confirmed</p>}
+            {error && <p role="alert" className="text-sm text-danger">{error}</p>}
+            <button disabled={busy || !Object.keys(changes).length || entry?.deadHand} onClick={() => void confirmBowls()}
+              className="min-h-12 w-full rounded-xl bg-primary font-black text-black disabled:opacity-40">
+              {busy ? "Saving…" : "Confirm picks"}
+            </button>
+          </div>
           {entry?.bowlScore != null && <Score label="Bowl score" value={entry.bowlScore} />}
         </section>
       )}
@@ -171,10 +217,6 @@ export default function CfbPostseasonPage() {
       )}
     </main>
   );
-}
-
-function Metric({ label, value, alert = false }: { label: string; value: string; alert?: boolean }) {
-  return <div className={`rounded-xl border p-2 ${alert ? "border-amber-300/50 text-amber-200" : "border-border"}`}><strong className="block text-base">{value}</strong><span className="text-[8px] uppercase tracking-wide text-muted">{label}</span></div>;
 }
 
 function SaveBar({ busy, locked, ready, onSave, onLock, label }: { busy: boolean; locked: boolean; ready: boolean; onSave: () => void; onLock: () => void; label: string }) {

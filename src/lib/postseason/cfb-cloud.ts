@@ -182,12 +182,8 @@ export async function loadMyCfbPostseasonEntry(
 }
 
 export async function saveMyCfbPostseasonEntry(input: {
-  bowlPicks: Record<string, string>;
-  bowlAllocations: Record<string, number>;
   cfpPicks: Record<string, string>;
-  lockBowl?: boolean;
   lockCfp?: boolean;
-  deadHand?: boolean;
   seasonKey?: number;
 }): Promise<{ ok: boolean; error?: string }> {
   const session = getSession();
@@ -197,10 +193,6 @@ export async function saveMyCfbPostseasonEntry(input: {
     league_id: session.leagueId,
     user_id: session.playerId,
     season_key: input.seasonKey ?? canonicalSeasonYear(),
-    bowl_picks: input.bowlPicks,
-    bowl_allocations: input.bowlAllocations,
-    dead_hand: input.deadHand ?? existing?.deadHand ?? false,
-    bowl_locked_at: existing?.bowlLockedAt || (input.lockBowl ? new Date().toISOString() : null),
     cfp_picks: input.cfpPicks,
     cfp_locked_at: existing?.cfpLockedAt || (input.lockCfp ? new Date().toISOString() : null),
   };
