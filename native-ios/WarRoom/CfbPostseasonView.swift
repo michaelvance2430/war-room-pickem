@@ -9,7 +9,11 @@ struct CfbPostseasonHubView: View {
         case .conferenceChampionships:
             ConferenceChampionshipGateView(membership: membership)
         case .bowlMania, .cfpFirstRound, .cfpQuarterfinals, .cfpSemifinals, .cfpChampionship, .seasonComplete:
-            BowlManiaView(membership: membership)
+            if membership.leagues.mode == "foundry" {
+                BowlManiaView(membership: membership)
+            } else {
+                SyncedPostseasonView(membership: membership, compact: false)
+            }
         case .regularSeason:
             ContentUnavailableView("Postseason sealed", systemImage: "lock.shield.fill", description: Text("Finish the regular season before opening Phase II."))
         }
@@ -764,7 +768,7 @@ private struct CfbPlayoffBracketView: View {
             async let loadedEntry = SupabaseAPI.cfbPostseasonEntry(token: token, leagueId: membership.leagueId, userId: user.id, seasonKey: seasonKey)
             async let loadedResults = SupabaseAPI.cfbPostseasonResults(token: token, leagueId: membership.leagueId, seasonKey: seasonKey)
             let (entry, results) = try await (loadedEntry, loadedResults)
-            if let entry { if !entry.cfpPicks.isEmpty { picks = entry.cfpPicks }; totalPredictions = entry.cfpTotalPredictions; locked = entry.cfpLockedAt != nil; cfpScore = entry.cfpScore }
+            if let entry { if !entry.cfpPicks.isEmpty { picks = entry.cfpPicks }; totalPredictions = entry.cfpTotalPredictions ?? [:]; locked = entry.cfpLockedAt != nil; cfpScore = entry.cfpScore }
             cfpResultsCount = results?.cfpResults.count ?? 0
             if membership.leagues.mode == "foundry" { foundryStandings = try await SupabaseAPI.foundryCfbPostseasonStandings(token: token, leagueId: membership.leagueId, seasonKey: seasonKey) }
         } catch { self.error = error.localizedDescription }

@@ -2401,7 +2401,7 @@ struct StandingsView: View {
             async let loadedTrophies = SupabaseAPI.leagueTrophies(token: token, leagueId: membership.leagueId)
             async let loadedCompetitiveStatus = SupabaseAPI.competitiveLeagueStatus(token: token, leagueId: membership.leagueId)
             async let loadedPostseasonScores: [CfbPostseasonScore] = membership.leagues.sportId.lowercased() == "cfb" && membership.leagues.currentWeek >= membership.leagues.regularSeasonWeeks + 2
-                ? SupabaseAPI.cfbPostseasonScoreboard(token: token, leagueId: membership.leagueId, seasonKey: Calendar.current.component(.year, from: Date()))
+                ? SupabaseAPI.cfbPostseasonScoreboard(token: token, leagueId: membership.leagueId, seasonKey: PostseasonSync.year())
                 : []
             standings = try await loadedStandings
             competitiveStatus = try? await loadedCompetitiveStatus
@@ -3119,7 +3119,7 @@ struct HomeView: View {
                         }
                         if membership.leagues.usesCfbPostseasonBoard {
                             NavigationLink { CfbPostseasonHubView(membership: membership) } label: {
-                                StatusCard(kicker: "CFB POSTSEASON · WEEK \(membership.leagues.currentWeek)", title: "Open the Bowl Board", detail: "View the bowl field and your CFP selections.", icon: "ticket.fill", accent: .yellow)
+                                SyncedPostseasonView(membership: membership, compact: true)
                             }.buttonStyle(WarRoomCardButtonStyle())
                         } else if let scorecard = unreadRegularScorecard {
                             Button { openRegularScorecard(scorecard) } label: {

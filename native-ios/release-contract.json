@@ -1,6 +1,6 @@
 {
-  "version": "3.5.2",
-  "build": "36",
+  "version": "3.5.3",
+  "build": "37",
   "bundle_id": "com.warroompicks.WarRoom",
   "project_id": "dorhjepugsjpmnuzdzck",
   "required_commits": {
@@ -17,7 +17,8 @@
     "Week 15 commissioner access": "631dcd8",
     "Native postseason Picks and Home": "a3839b0",
     "Bowl Nuclear risk confirmation": "0adf906",
-    "Fixed ATS bowl scoring and frozen lines": "28d3b90"
+    "Fixed ATS bowl scoring and frozen lines": "28d3b90",
+    "Shipping bowl spreads baseline": "e7a5f74"
   },
   "functions": {
     "cfb-polls": {
@@ -31,6 +32,10 @@
     "autonomous-football-results": {
       "minimum_version": 13,
       "source": "supabase/functions/autonomous-football-results/index.ts"
+    },
+    "cfb-postseason-finals": {
+      "minimum_version": 3,
+      "source": "supabase/functions/cfb-postseason-finals/index.ts"
     }
   },
   "migrations": [
@@ -41,7 +46,12 @@
     "build34_locker_mute_guard",
     "cfb_bowl_spreads_and_equal_scoring",
     "schedule_bowl_line_pull",
-    "validate_bowl_sides_without_confidence"
+    "validate_bowl_sides_without_confidence",
+    "save_cfb_bracket_and_running_scoreboard",
+    "cfb_individual_kickoffs",
+    "individual_bowl_kickoff_locks",
+    "cfb_postseason_auto_finals",
+    "schedule_cfb_postseason_finals"
   ],
   "checks": [
     "poll_handler",
@@ -55,7 +65,8 @@
     "locker_ui",
     "unread_traffic",
     "owner_deletion_database",
-    "poll_ranking_regression"
+    "poll_ranking_regression",
+    "postseason_sync"
   ],
   "review_checks": [
     "physical_device_deletion_recording",

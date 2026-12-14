@@ -345,7 +345,7 @@ struct CfbPostseasonEntry: Decodable, Sendable {
     let deadHand: Bool
     let bowlLockedAt: String?
     let cfpPicks: [String: String]
-    let cfpTotalPredictions: [String: Int]
+    let cfpTotalPredictions: [String: Int]?
     let cfpLockedAt: String?
     let bowlScore: Int?
     let cfpScore: Int?
@@ -3088,4 +3088,64 @@ enum SupabaseAPI {
         let division: String
     }
     private struct RequestError: LocalizedError { let message: String; var errorDescription: String? { message } }
+}
+
+extension SupabaseAPI {
+    static func postseasonTimes(token: String, league: UUID?, season: Int) async throws -> [PostseasonTime] {
+        let table = league == nil ? "cfb_playoff_schedule" : "cfb_bowl_lines"
+        var parts = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/" + table), resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name:"select",value: league == nil ? "game_id,kickoff" : "game_id,kickoff,away,home"),
+                     URLQueryItem(name:"season_key",value:"eq.\(season)")]
+        if let league { items.append(URLQueryItem(name:"league_id",value:"eq.\(league.uuidString)")) }
+        parts.queryItems = items
+        return try await send(authorizedRequest(url: parts.url!, token: token), as: [PostseasonTime].self)
+    }
+
+    static func loadPostseasonSync(token: String, league: UUID, player: UUID, season: Int) async throws -> PostseasonSync {
+        async let field = cfbPostseasonSlate(token: token, leagueId: league, seasonKey: season)
+        async let mine = cfbPostseasonEntry(token: token, leagueId: league, userId: player, seasonKey: season)
+        async let finals = cfbPostseasonResults(token: token, leagueId: league, seasonKey: season)
+        async let bowls = postseasonTimes(token: token, league: league, season: season)
+        async let playoff = postseasonTimes(token: token, league: nil, season: season)
+        async let labels = bowlLines(token: token, leagueId: league, seasonKey: season)
+        let (slate,entry,results,b,c,lines) = try await (field,mine,finals,bowls,playoff,labels)
+        guard let slate, slate.bowlGames.count == 25, slate.cfpSeeds.count == 12 else {
+            throw RequestError(message:"Waiting for the published postseason field.")
+        }
+        var times: [String:Date] = [:]
+        for row in b where slate.bowlGames.contains(where: { $0.id == row.game_id && $0.away == row.away && $0.home == row.home }) {
+            times[row.game_id] = row.date
+        }
+        for row in c { times[row.game_id] = row.date }
+        return PostseasonSync(games: slate.bowlGames, seeds: slate.cfpSeeds, bowls: entry?.bowlPicks ?? [:],
+            bracket: entry?.cfpPicks ?? [:], covers: results?.bowlResults ?? [:], winners: results?.cfpResults ?? [:],
+            lines: lines, times: times, finalBowlScore: entry?.bowlScore, finalCfpScore: entry?.cfpScore)
+    }
+
+    private struct BracketReceipt: Decodable { let picks: [String:String] }
+    static func savePostseasonChoice(token: String, league: UUID, player: UUID, season: Int,
+                                     current: PostseasonSync, id: String, team: String, playoff: Bool) async throws -> [String:String] {
+        var body: [String:Any] = ["p_league_id":league.uuidString,"p_season_key":season]
+        let name = playoff ? "save_cfb_bracket" : "confirm_cfb_bowl_picks"
+        if playoff {
+            let latest = try await cfbPostseasonEntry(token: token,leagueId: league,userId: player,seasonKey: season)
+            guard (latest?.cfpPicks ?? [:]) == current.bracket else {
+                throw RequestError(message:"Your bracket changed on another device. Refresh before choosing again.")
+            }
+            guard let picks = current.edited(id, team:team, at:Date()) else { throw RequestError(message:"this game is locked due to kickoff") }
+            body["p_picks"] = picks
+            body["p_lock"] = true
+        } else {
+            body["p_changes"] = [id:team]
+        }
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path:"rest/v1/rpc/" + name),token:token)
+        request.httpMethod = "POST"
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject:body)
+        let saved: [String:String]
+        if playoff { saved = try await send(request,as:BracketReceipt.self).picks }
+        else { saved = try await send(request,as:[String:String].self) }
+        guard saved[id] == team else { throw RequestError(message:"Save unconfirmed. Refresh and retry.") }
+        return saved
+    }
 }
