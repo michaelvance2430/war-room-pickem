@@ -29,11 +29,12 @@ assert.equal(changed.final, undefined, "changing R1 must invalidate downstream c
 
 const screen = readFileSync(new URL("../src/app/postseason/page.tsx", import.meta.url), "utf8");
 const cloud = readFileSync(new URL("../src/lib/postseason/cfb-cloud.ts", import.meta.url), "utf8");
-assert.match(screen, /Save Draft/);
+assert.match(screen, /Save CFP picks/);
 assert.match(screen, /confirm_cfb_bowl_picks/);
 assert.match(screen, /Picks locked/);
-assert.match(screen, /label="CFP Bracket"/);
-assert.match(screen, /Lock \{label\}/);
+assert.match(screen, /this game is locked due to kickoff/);
+assert.doesNotMatch(screen, /This cannot be undone/);
+assert.match(screen, /kickoff <= Date.now/);
 assert.doesNotMatch(screen, /localStorage|sessionStorage/);
 assert.match(cloud, /cfb_postseason_slates/);
 assert.match(cloud, /cfb_postseason_entries/);

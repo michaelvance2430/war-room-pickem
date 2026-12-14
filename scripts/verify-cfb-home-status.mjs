@@ -15,3 +15,9 @@ assert.equal(check(partial,{0:"2026-12-15T12:00Z"}).action,"Pick 1 more bowl gam
 assert.equal(check(partial,{0:"2026-12-13T12:00Z"}).missed,1);
 assert.equal(check(partial,{0:"2026-12-13T12:00Z"}).done,true);
 console.log("CFB home status passed");
+
+const late = {...entry,cfpPicks:{...entry.cfpPicks}};
+delete late.cfpPicks[0];
+assert.equal(check(late).done,false);
+assert.equal(postseasonStatus(games,late,ids,{},Date.now(),{0:"2020-01-01"}).done,true);
+assert.equal(postseasonStatus(games,entry,ids,{},Date.now(),{}, {}, {1:["Y","Z"]}).done,false);

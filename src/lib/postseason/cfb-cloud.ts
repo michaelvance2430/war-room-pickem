@@ -181,3 +181,10 @@ export async function saveMyCfbPostseasonEntry(input: {
   }
   return { ok: true };
 }
+
+export async function loadCfpKickoffs(season: number): Promise<Record<string,string>> {
+  const { data, error } = await createClient().from("cfb_playoff_schedule")
+    .select("game_id,kickoff").eq("season_key",season);
+  if (error) throw new Error(error.message);
+  return Object.fromEntries((data ?? []).map(row => [row.game_id,row.kickoff]));
+}

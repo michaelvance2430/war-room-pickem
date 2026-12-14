@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { getSession } from "@/lib/league";
 import { createClient } from "@/lib/supabase/client";
-import { CFB_CFP_GAME_ORDER, loadCfbPostseasonSlate, loadMyCfbPostseasonEntry } from "@/lib/postseason/cfb-cloud";
+import { cfpMatchups, loadCfpKickoffs, loadCfbPostseasonResults, CFB_CFP_GAME_ORDER, loadCfbPostseasonSlate, loadMyCfbPostseasonEntry } from "@/lib/postseason/cfb-cloud";
 import { postseasonStatus } from "@/lib/postseason/cfb-home-status";
 
 type Status = ReturnType<typeof postseasonStatus>;
@@ -21,13 +21,17 @@ export default function CfbPostseasonHome({ isCommish }: { isCommish: boolean })
       const session = getSession();
       try {
         if (!session?.leagueId || !session.playerId) throw new Error();
-        const [slate, entry] = await Promise.all([loadCfbPostseasonSlate(), loadMyCfbPostseasonEntry()]);
+        const [slate, entry, results] = await Promise.all([
+          loadCfbPostseasonSlate(), loadMyCfbPostseasonEntry(), loadCfbPostseasonResults(),
+        ]);
         if (!active || request !== revision) return;
         if (!slate || slate.bowlGames.length !== 25) {
           setStatus(null);
           setMessage("Waiting for the postseason field");
           return;
         }
+        const cfpTimes = await loadCfpKickoffs(slate.seasonKey);
+        const matchups = cfpMatchups(slate.cfpSeeds, { ...entry?.cfpPicks, ...results.cfpResults });
         const times: Record<string,string> = {};
         const initial = postseasonStatus(slate.bowlGames, entry, CFB_CFP_GAME_ORDER, times, Date.now());
         if (initial.pending) {
@@ -41,7 +45,7 @@ export default function CfbPostseasonHome({ isCommish }: { isCommish: boolean })
         }
         if (!active || request !== revision) return;
         if (getSession()?.playerId !== session.playerId || getSession()?.leagueId !== slate.leagueId) throw new Error();
-        setStatus(postseasonStatus(slate.bowlGames, entry, CFB_CFP_GAME_ORDER, times, Date.now()));
+        setStatus(postseasonStatus(slate.bowlGames, entry, CFB_CFP_GAME_ORDER, times, Date.now(), cfpTimes, results.cfpResults, matchups));
       } catch {
         if (active && request === revision) {
           setStatus(null);
@@ -75,8 +79,8 @@ export default function CfbPostseasonHome({ isCommish }: { isCommish: boolean })
             {status ? status.done ? "✓ You’re all set" : status.action || "Waiting for kickoff times" : message}
           </h2>
           {status && <>
-            <p className="mt-2 font-bold text-white">{status.saved}/25 bowl picks saved{status.missed ? ` · ${status.missed} missed` : ""} · {status.locked ? "CFP bracket locked (11/11)" : "CFP bracket not locked"}</p>
-            <p className="mt-1 text-sm text-white/75">{status.done && "No action needed. "}Bowl picks lock individually at kickoff. Games score automatically after finals.</p>
+            <p className="mt-2 font-bold text-white">{status.saved}/25 bowl picks saved{status.missed ? ` · ${status.missed} missed` : ""} · {status.cfpSaved}/11 CFP picks saved{status.cfpMissed ? ` · ${status.cfpMissed} missed` : ""}</p>
+            <p className="mt-1 text-sm text-white/75">{status.done && "No action needed. "}Each pick locks at its own kickoff. Spreads stay fixed. Games score automatically after finals.</p>
           </>}
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-4">
