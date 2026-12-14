@@ -7,9 +7,270 @@
 
 import Testing
 import Foundation
+import UserNotifications
 @testable import WarRoom
 
 struct WarRoomTests {
+    @Test func apRankingTreatsOmittedFirstPlaceVotesAsZero() throws {
+        let data = Data(#"{"id":"team-id","name":"Rebels","market":"Ole Miss","rank":9,"points":921}"#.utf8)
+        let ranking = try JSONDecoder().decode(CfbAPRanking.self, from: data)
+        #expect(ranking.firstPlaceVotes == 0)
+        #expect(ranking.market == "Ole Miss")
+    }
+
+    @Test func newLeaguesDefaultToOneHundredPlayerSeats() {
+        #expect(LeagueCreationDefaults.maxMembers == 100)
+    }
+
+    @Test func lobbyRoomsAreSeparatedIntoStableSportSections() {
+        func room(_ name: String, _ sportId: String) -> LobbyRoom {
+            LobbyRoom(
+                id: UUID(), name: name, sportId: sportId, accessMode: "public",
+                humanCount: 2, maxHumanMembers: 100, seatsLeft: 98, isFull: false,
+                isMember: false, requestStatus: nil, requestCount: nil, denialReason: nil
+            )
+        }
+        let sections = LobbySportRoomGrouping.sections(for: [
+            room("Women First", "ncaaw"), room("Sunday Pros", "nfl"),
+            room("Zebra", "cfb"), room("Alpha", "ncaafb"), room("Frozen", "nhl"),
+            room("Men First", "ncaam")
+        ])
+
+        #expect(sections.map(\.id) == ["cfb", "nfl", "ncaam", "ncaaw", "nhl"])
+        #expect(sections.map(\.title) == ["COLLEGE FOOTBALL", "NFL", "MEN'S FIELDHOUSE", "WOMEN'S FIELDHOUSE", "NHL"])
+        #expect(sections[0].rooms.map(\.name) == ["Alpha", "Zebra"])
+    }
+
+    @Test func lateCreatedFootballLeaguesOpenOnTheCalendarWeek() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = SeasonCardBuildGate.eastern
+        let septemberEight = try #require(calendar.date(from: DateComponents(year: 2026, month: 9, day: 8, hour: 12)))
+        let octoberSix = try #require(calendar.date(from: DateComponents(year: 2026, month: 10, day: 6, hour: 12)))
+        #expect(LeagueWeekPolicy.currentWeek(sportId: "cfb", at: septemberEight) == 2)
+        #expect(LeagueWeekPolicy.currentWeek(sportId: "cfb", at: octoberSix) == 6)
+        #expect(LeagueWeekPolicy.currentWeek(sportId: "nfl", at: septemberEight) == 1)
+    }
+
+    @Test func footballWeeklyCardsSupportFiveThroughThirty() {
+        #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 4) == 5)
+        #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 7) == 7)
+        #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 11) == 11)
+        #expect(WeeklyCardSizePolicy.size(sportId: "nfl", requested: 30) == 30)
+        #expect(WeeklyCardSizePolicy.size(sportId: "cfb", requested: 31) == 30)
+    }
+
+
+    @Test func seasonOpeningPlaysOncePerSportAndWeekNotOncePerLeagueSwitch() {
+        let userID = UUID(uuidString: "10000000-0000-0000-0000-000000000001")!
+        let cfbWeekOne = SeasonOpeningPolicy.storageKey(userID: userID, sportID: "CFB", week: 1)
+        let sameCFBWeek = SeasonOpeningPolicy.storageKey(userID: userID, sportID: "cfb", week: 1)
+        let cfbWeekTwo = SeasonOpeningPolicy.storageKey(userID: userID, sportID: "cfb", week: 2)
+        let nflWeekOne = SeasonOpeningPolicy.storageKey(userID: userID, sportID: "nfl", week: 1)
+
+        #expect(cfbWeekOne == sameCFBWeek)
+        #expect(cfbWeekOne != cfbWeekTwo)
+        #expect(cfbWeekOne != nflWeekOne)
+        #expect(!cfbWeekOne.contains("league"))
+    }
+
+    @Test func everyCardDeskUnlocksExactlyOneWeekBeforeItsScheduledWindow() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = SeasonCardBuildGate.eastern
+
+        let expected: [(String, Int, DateComponents)] = [
+            ("cfb", 0, DateComponents(year: 2026, month: 8, day: 20)),
+            ("cfb", 1, DateComponents(year: 2026, month: 8, day: 27)),
+            ("cfb", 2, DateComponents(year: 2026, month: 9, day: 1)),
+            ("nfl", 1, DateComponents(year: 2026, month: 9, day: 3)),
+            ("nfl", 2, DateComponents(year: 2026, month: 9, day: 10)),
+            ("ncaam", 1, DateComponents(year: 2026, month: 10, day: 26)),
+            ("ncaam", 2, DateComponents(year: 2026, month: 11, day: 2)),
+            ("ncaaw", 2, DateComponents(year: 2026, month: 11, day: 2)),
+        ]
+
+        for (sport, week, components) in expected {
+            let unlock = try #require(SeasonCardBuildGate.unlockDate(sportId: sport, week: week))
+            let actual = calendar.dateComponents([.year, .month, .day], from: unlock)
+            #expect(actual.year == components.year)
+            #expect(actual.month == components.month)
+            #expect(actual.day == components.day)
+            #expect(!SeasonCardBuildGate.allowsBuild(sportId: sport, week: week, at: unlock.addingTimeInterval(-1)))
+            #expect(SeasonCardBuildGate.allowsBuild(sportId: sport, week: week, at: unlock))
+            #expect(SeasonCardBuildGate.lockedMessage(sportId: sport, week: week).contains("PAGE OPENS"))
+        }
+        #expect(!SeasonCardBuildGate.allowsBuild(sportId: "unsupported", week: 1, at: .distantFuture))
+        #expect(!SeasonCardBuildGate.allowsBuild(sportId: "cfb", week: 99, at: .distantFuture))
+    }
+
+    @Test func patreonStatusNeverTurnsSupportIntoGameplayAuthority() throws {
+        let active = try JSONDecoder().decode(PatreonConnectionStatus.self, from: Data("""
+        {"connected":true,"membership_status":"active_patron","currently_entitled_amount_cents":500,"founding_supporter_number":2}
+        """.utf8))
+        let unlinked = try JSONDecoder().decode(PatreonConnectionStatus.self, from: Data("""
+        {"connected":false}
+        """.utf8))
+        #expect(active.badge == "ACTIVE SUPPORTER")
+        #expect(active.recognitionTitle == "FOUNDING TEN · #02")
+        #expect(unlinked.badge == "NOT CONNECTED")
+        #expect(unlinked.recognitionTitle == nil)
+    }
+
+    @Test func leagueAttentionKeepsPlayerAndCommissionerWorkSeparate() {
+        let playerTasks = LeagueAttentionTaskClassifier.playerTasks(
+            sportID: "cfb",
+            week: 3,
+            card: .present,
+            pick: .missing,
+            crystalBall: .present,
+            favoriteTeam: .present
+        )
+        let commissionerTasks = LeagueAttentionTaskClassifier.commissionerTasks(
+            isCommissioner: true,
+            week: 3,
+            card: .present,
+            hasTrophy: false
+        )
+        #expect(playerTasks == ["Make Week 3 picks"])
+        #expect(commissionerTasks == ["Choose championship hardware"])
+    }
+
+    @Test func leagueAttentionNeverInventsTasksWhenStatusCannotLoad() {
+        let playerTasks = LeagueAttentionTaskClassifier.playerTasks(
+            sportID: "nfl",
+            week: 2,
+            card: .unavailable,
+            pick: .unavailable,
+            crystalBall: .unavailable,
+            favoriteTeam: .unavailable
+        )
+        let commissionerTasks = LeagueAttentionTaskClassifier.commissionerTasks(
+            isCommissioner: true,
+            week: 2,
+            card: .unavailable,
+            hasTrophy: true
+        )
+        #expect(playerTasks.isEmpty)
+        #expect(commissionerTasks.isEmpty)
+    }
+
+    @Test func leagueAttentionUsesSportSpecificChampionLanguage() {
+        #expect(LeagueAttentionTaskClassifier.playerTasks(
+            sportID: "nfl", week: 1, card: .missing, pick: .missing, crystalBall: .missing, favoriteTeam: .present
+        ) == ["Call the Super Bowl champion"])
+        #expect(LeagueAttentionTaskClassifier.playerTasks(
+            sportID: "ncaaw", week: 1, card: .missing, pick: .missing, crystalBall: .missing, favoriteTeam: .present
+        ) == ["Lock Crystal Ball"])
+    }
+
+    @Test func leagueInviteRouterAcceptsOnlyWarRoomJoinLinks() throws {
+        let token = String(repeating: "a", count: 64)
+        let valid = try #require(URL(string: "https://app.war-room-picks.com/invite/\(token)"))
+        #expect(LeagueInviteRouter.parse(valid)?.token == token)
+        #expect(LeagueInviteRouter.parse(URL(string: "https://app.war-room-picks.com/join?code=h54ksj")!)?.legacyCode == "H54KSJ")
+        #expect(LeagueInviteRouter.parse(URL(string: "https://example.com/join?code=H54KSJ")!) == nil)
+        #expect(LeagueInviteRouter.parse(URL(string: "https://app.war-room-picks.com/join?code=bad-code!")!) == nil)
+        #expect(LeagueInviteRouter.parse(URL(string: "https://app.war-room-picks.com/other?code=H54KSJ")!) == nil)
+    }
+
+    @Test func rankedTeamsUseDistinctTopTenAndTopTwentyFiveTiers() {
+        #expect(RankedTeamTier(rank: 1) == .topTen)
+        #expect(RankedTeamTier(rank: 10) == .topTen)
+        #expect(RankedTeamTier(rank: 11) == .ranked)
+        #expect(RankedTeamTier(rank: 25) == .ranked)
+        #expect(RankedTeamTier(rank: 26) == .unranked)
+        #expect(RankedTeamTier(rank: nil) == .unranked)
+    }
+
+    @Test func resultNotificationPreservesExactDispatchRoute() throws {
+        let leagueId = UUID(uuidString: "76730ee3-d440-4a91-9616-a768ffc03189")!
+        let route = try #require(WarRoomNotificationRoute(userInfo: [
+            "destination": "results",
+            "league_id": leagueId.uuidString.lowercased(),
+            "week": 0,
+        ]))
+        #expect(route.destination == "results")
+        #expect(route.leagueId == leagueId)
+        #expect(route.week == 0)
+        #expect(try JSONDecoder().decode(WarRoomNotificationRoute.self, from: JSONEncoder().encode(route)) == route)
+    }
+
+    @Test func selectionSundayNotificationKeepsBothPostseasonTasksVisible() throws {
+        let leagueId = UUID(uuidString: "76730ee3-d440-4a91-9616-a768ffc03189")!
+        let selectionSunday = try #require(WarRoomNotificationRoute(userInfo: [
+            "destination": "picks",
+            "league_id": leagueId.uuidString.lowercased(),
+            "kind": "fieldhouse_selection_sunday",
+        ]))
+        let laterRound = try #require(WarRoomNotificationRoute(userInfo: [
+            "destination": "picks",
+            "league_id": leagueId.uuidString.lowercased(),
+            "kind": "fieldhouse_round_open",
+        ]))
+
+        #expect(selectionSunday.routesToFieldhousePostseasonOverview)
+        #expect(!laterRound.routesToFieldhousePostseasonOverview)
+        #expect(try JSONDecoder().decode(WarRoomNotificationRoute.self, from: JSONEncoder().encode(selectionSunday)) == selectionSunday)
+    }
+
+    @Test func notificationPreferencePreservesExistingUsersAndExplicitOptOut() throws {
+        let suite = "warroom-tests-notifications-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(WarRoomNotificationCenter.preferenceEnabled(in: defaults))
+        defaults.set(false, forKey: WarRoomNotificationCenter.preferenceEnabledKey)
+        #expect(!WarRoomNotificationCenter.preferenceEnabled(in: defaults))
+        defaults.set(true, forKey: WarRoomNotificationCenter.preferenceEnabledKey)
+        #expect(WarRoomNotificationCenter.preferenceEnabled(in: defaults))
+    }
+
+    @Test func notificationAuthorizationStatusUsesStableBackendValues() {
+        #expect(WarRoomNotificationCenter.authorizationStatusName(.notDetermined) == "not_determined")
+        #expect(WarRoomNotificationCenter.authorizationStatusName(.denied) == "denied")
+        #expect(WarRoomNotificationCenter.authorizationStatusName(.authorized) == "authorized")
+        #expect(WarRoomNotificationCenter.authorizationStatusName(.provisional) == "provisional")
+        #expect(WarRoomNotificationCenter.authorizationStatusName(.ephemeral) == "ephemeral")
+    }
+
+    @Test func dispatchAlwaysExposesExactlyFourOrderedPages() {
+        #expect(DispatchPageCatalog.names == ["FRONT", "SPORTS", "RIVALRIES", "PROMOTION"])
+    }
+
+    @Test func cfbAutomaticPropsScaleToTheCommissionersFinalCardSize() {
+        #expect(AutomaticPropCopyPolicy.resolved("Five-game total is 281+", cardSize: 7, sportId: "cfb") == "7-game total is 393+")
+        #expect(AutomaticPropCopyPolicy.resolved("No — combined is 201+", cardSize: 8, sportId: "cfb") == "No — combined is 321+")
+        #expect(AutomaticPropCopyPolicy.resolved("Will the home team win all five games straight up?", cardSize: 9, sportId: "cfb") == "Will the home team win all 9 games straight up?")
+        #expect(AutomaticPropCopyPolicy.resolved("Home teams go 5–0", cardSize: 10, sportId: "cfb") == "Home teams go 10–0")
+        #expect(AutomaticPropCopyPolicy.resolved("Five-game total is 281+", cardSize: 10, sportId: "nfl") == "10-game total is 561+")
+    }
+
+    @Test func newestUnseenDispatchOpensOnlyOncePerMemberAndLeague() throws {
+        let userId = UUID(uuidString: "10000000-0000-0000-0000-000000000001")!
+        let leagueId = UUID(uuidString: "20000000-0000-0000-0000-000000000001")!
+        let suite = "warroom-tests-dispatch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let data = Data("""
+        [{"id":"30000000-0000-0000-0000-000000000002","week_number":1,"week_label":"Week 1","volume_label":"Vol. 1","payload":{},"created_at":"2026-09-07T05:00:00Z"},
+         {"id":"30000000-0000-0000-0000-000000000001","week_number":0,"week_label":"Week 0","volume_label":"Vol. 0","payload":{},"created_at":"2026-08-30T05:00:00Z"}]
+        """.utf8)
+        let editions = try JSONDecoder().decode([GazetteEditionRow].self, from: data)
+
+        let first = try #require(DispatchPresentationPolicy.newestUnread(
+            editions: editions,
+            userId: userId,
+            leagueId: leagueId,
+            defaults: defaults
+        ))
+        #expect(first.weekNumber == 1)
+        DispatchPresentationPolicy.markSeen(first, userId: userId, leagueId: leagueId, defaults: defaults)
+        #expect(DispatchPresentationPolicy.newestUnread(
+            editions: editions,
+            userId: userId,
+            leagueId: leagueId,
+            defaults: defaults
+        ) == nil)
+    }
 
     @Test func careerTrophiesCollapseDuplicateHardwareForTheSameSeason() {
         let ben = UUID(uuidString: "fdddf273-2430-42db-9127-b8fa7efc1572")!
@@ -20,6 +281,16 @@ struct WarRoomTests {
         let trophies = LegacyCareerRecords.trophies(for: ben, merging: [first, duplicate])
 
         #expect(trophies.filter { $0.seasonYear == 2025 && $0.trophyType == "crystal_ball" }.count == 1)
+    }
+
+    @Test func careerTrophiesPreserveHardwareWonInSeparateLiveLeagues() {
+        let player = UUID()
+        let firstLeague = ProfileTrophy(id: UUID(), leagueId: UUID(), seasonYear: 2027, trophyType: "championship", winnerName: "Player", winnerUserId: player, subtitle: nil, notes: nil, awardedAt: "2027-04-06T23:00:00Z", trophyDesignId: "m-fieldhouse-cup")
+        let secondLeague = ProfileTrophy(id: UUID(), leagueId: UUID(), seasonYear: 2027, trophyType: "championship", winnerName: "Player", winnerUserId: player, subtitle: nil, notes: nil, awardedAt: "2027-04-06T23:00:00Z", trophyDesignId: "m-fieldhouse-cup")
+
+        let trophies = LegacyCareerRecords.trophies(for: player, merging: [firstLeague, secondLeague])
+
+        #expect(trophies.count == 2)
     }
 
     @Test func bettingLinesAlwaysResolveWithoutATie() {
@@ -36,12 +307,19 @@ struct WarRoomTests {
     }
 
     @Test func leagueAutoBalanceIsEvenAndMinimizesMoves() {
-        let players = (0..<11).map { index in
-            LeagueDivisionBalanceCandidate(
-                membershipId: UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index + 1))!,
+        var players: [LeagueDivisionBalanceCandidate] = []
+        for index in 0..<11 {
+            let division: String
+            if index < 4 { division = "North" }
+            else if index < 7 { division = "South" }
+            else if index < 9 { division = "East" }
+            else { division = "West" }
+            let identifier = String(format: "00000000-0000-0000-0000-%012d", index + 1)
+            players.append(LeagueDivisionBalanceCandidate(
+                membershipId: UUID(uuidString: identifier)!,
                 name: "Player \(index + 1)",
-                currentDivision: index < 4 ? "North" : (index < 7 ? "South" : (index < 9 ? "East" : "West"))
-            )
+                currentDivision: division
+            ))
         }
         let assignments = LeagueDivisionBalancer.assignments(for: players)
         let counts = Dictionary(grouping: assignments.values, by: { $0 }).mapValues(\.count)
@@ -197,6 +475,111 @@ struct WarRoomTests {
         #expect(!codes.contains("road_dog"))
     }
 
+    @Test func competitiveLeagueRequiresFourPlayersAtSeventyFivePercent() {
+        #expect(CompetitiveLeaguePolicy.requiredLockedCards(eligibleCards: 10) == 8)
+        #expect(CompetitiveLeaguePolicy.requiredLockedCards(eligibleCards: 9) == 7)
+        #expect(!CompetitiveLeaguePolicy.playerQualifies(lockedCards: 7, eligibleCards: 10))
+        #expect(CompetitiveLeaguePolicy.playerQualifies(lockedCards: 8, eligibleCards: 10))
+        #expect(!CompetitiveLeaguePolicy.playerQualifies(lockedCards: 1, eligibleCards: 1))
+        #expect(!CompetitiveLeaguePolicy.isOfficial(activePlayers: 1))
+        #expect(!CompetitiveLeaguePolicy.isOfficial(activePlayers: 3))
+        #expect(CompetitiveLeaguePolicy.isOfficial(activePlayers: 4))
+    }
+
+    @Test func tenSoloLeagueChampionshipsNeverEnterTheHardwareTrack() {
+        let farmedRooms = Array(repeating: 1, count: 10)
+        #expect(farmedRooms.allSatisfy { !CompetitiveLeaguePolicy.isOfficial(activePlayers: $0) })
+        #expect(farmedRooms.filter(CompetitiveLeaguePolicy.isOfficial(activePlayers:)).isEmpty)
+    }
+
+    @Test func competitiveLeagueBannerNeverConfusesMembersWithActivePlayers() {
+        let status = CompetitiveLeagueStatus(
+            leagueId: UUID(), sportId: "cfb", status: "demo",
+            activeHumanCount: 3, totalHumanCount: 14,
+            minimumActivePlayers: 4, requiredParticipationPercent: 75,
+            minimumLockedCards: 4,
+            qualification: [
+                CompetitiveLeagueQualification(
+                    userId: UUID(), eligibleCards: 6, lockedCards: 5,
+                    requiredLockedCards: 5, qualifies: true
+                )
+            ]
+        )
+        let copy = CompetitiveLeagueBannerPolicy.copy(status: status, seasonIsFrozen: false)
+        #expect(copy.title == "DEMO TRACK · NEED 1 MORE ACTIVE PLAYER")
+        #expect(copy.detail.contains("3 of 4 active players currently qualify"))
+        #expect(!copy.detail.contains("14 of 4"))
+        #expect(!copy.isHardwareEligible)
+    }
+
+    @Test func competitiveLeagueBannerDoesNotCallLargeRoomsDemoBeforeFourScoredCards() {
+        let status = CompetitiveLeagueStatus(
+            leagueId: UUID(), sportId: "cfb", status: "demo",
+            activeHumanCount: 0, totalHumanCount: 43,
+            minimumActivePlayers: 4, requiredParticipationPercent: 75,
+            minimumLockedCards: 4,
+            qualification: [
+                CompetitiveLeagueQualification(
+                    userId: UUID(), eligibleCards: 1, lockedCards: 1,
+                    requiredLockedCards: 1, qualifies: false
+                )
+            ]
+        )
+        let copy = CompetitiveLeagueBannerPolicy.copy(status: status, seasonIsFrozen: false)
+        #expect(copy.title == "HARDWARE TRACK · 43 PLAYERS")
+        #expect(copy.detail.contains("Final active status begins after four scored cards"))
+        #expect(copy.isHardwareEligible)
+    }
+
+    @Test func competitiveLeagueBannerOnlyPromisesHardwareAfterTheThreshold() {
+        let status = CompetitiveLeagueStatus(
+            leagueId: UUID(), sportId: "nfl", status: "official",
+            activeHumanCount: 4, totalHumanCount: 12,
+            minimumActivePlayers: 4, requiredParticipationPercent: 75,
+            minimumLockedCards: 4,
+            qualification: [
+                CompetitiveLeagueQualification(
+                    userId: UUID(), eligibleCards: 6, lockedCards: 5,
+                    requiredLockedCards: 5, qualifies: true
+                )
+            ]
+        )
+        let tracking = CompetitiveLeagueBannerPolicy.copy(status: status, seasonIsFrozen: false)
+        let frozen = CompetitiveLeagueBannerPolicy.copy(status: status, seasonIsFrozen: true)
+        #expect(tracking.title == "HARDWARE TRACK · 4 ACTIVE PLAYERS")
+        #expect(frozen.title == "OFFICIAL LEAGUE · PROFILE HARDWARE ENABLED")
+        #expect(frozen.isHardwareEligible)
+    }
+
+    @Test func duplicateLeagueCheevosNeverMultiplyCareerRankPoints() {
+        let firstLeague = UUID()
+        let secondLeague = UUID()
+        let rows = [
+            ProfileAchievement(leagueId: firstLeague, code: "championship_ring", title: "Championship Ring", flavor: "First room", earnedAt: "2026-12-01T00:00:00Z"),
+            ProfileAchievement(leagueId: secondLeague, code: "championship_ring", title: "Championship Ring", flavor: "Second room", earnedAt: "2027-12-01T00:00:00Z"),
+        ]
+        #expect(PromotionPoints.total(for: rows) == 200)
+
+        let merged = LegacyCareerRecords.achievements(for: UUID(), merging: rows)
+        #expect(merged.count == 1)
+        #expect(merged.first?.leagueId == secondLeague)
+    }
+
+    @Test func repeatChampionMilestonesStackWithoutDuplicatingTheBaseRing() {
+        let league = UUID()
+        let rows = [
+            ProfileAchievement(leagueId: league, code: "championship_ring", title: "Championship Ring", flavor: "Base ring", earnedAt: "2027-01-01T00:00:00Z"),
+            ProfileAchievement(leagueId: league, code: "three_ring_circus", title: "Three-Ring Circus", flavor: "Three titles", earnedAt: "2028-01-01T00:00:00Z"),
+            ProfileAchievement(leagueId: league, code: "five_star_dynasty", title: "Five-Star Dynasty", flavor: "Five titles", earnedAt: "2029-01-01T00:00:00Z"),
+            ProfileAchievement(leagueId: league, code: "ten_room_terror", title: "Ten-Room Terror", flavor: "Ten titles", earnedAt: "2030-01-01T00:00:00Z"),
+        ]
+
+        #expect(PromotionPoints.total(for: rows) == 550)
+        #expect(ProfileCosmetics.titleName(for: "three_ring_circus") == "Three-Time Champion")
+        #expect(ProfileCosmetics.titleName(for: "five_star_dynasty") == "Five-Star Dynasty")
+        #expect(ProfileCosmetics.titleName(for: "ten_room_terror") == "Ten-Room Terror")
+    }
+
     @Test func favoriteTeamIdsResolveForBoardLoyalty() {
         #expect(FootballTeamCatalog.team(forTeamId: "ohio-state", sportId: "cfb")?.name == "Ohio State")
         #expect(FootballTeamCatalog.team(forTeamId: "cfb-notre-dame", sportId: "cfb")?.name == "Notre Dame")
@@ -215,6 +598,37 @@ struct WarRoomTests {
         #expect(FootballTeamCatalog.matches("Hawaii Rainbow Warriors", favorite: hawaii))
     }
 
+    @Test func loginRequiresCommunityTermsForExistingAndNewAccounts() {
+        #expect(!loginSubmissionIsAllowed(
+            creating: false,
+            validEmail: true,
+            validPassword: true,
+            validDisplayName: true,
+            acceptedCommunityTerms: false
+        ))
+        #expect(loginSubmissionIsAllowed(
+            creating: false,
+            validEmail: true,
+            validPassword: true,
+            validDisplayName: true,
+            acceptedCommunityTerms: true
+        ))
+        #expect(!loginSubmissionIsAllowed(
+            creating: true,
+            validEmail: true,
+            validPassword: true,
+            validDisplayName: false,
+            acceptedCommunityTerms: true
+        ))
+        #expect(loginSubmissionIsAllowed(
+            creating: true,
+            validEmail: true,
+            validPassword: true,
+            validDisplayName: true,
+            acceptedCommunityTerms: true
+        ))
+    }
+
     @Test func boardDeclassifiesEachGameAtItsOwnKickoff() {
         let noon = "2026-09-05T16:00:00Z"
         let five = "2026-09-05T21:00:00Z"
@@ -227,9 +641,83 @@ struct WarRoomTests {
         #expect(boardGameIsDeclassified(startTime: sevenThirty, at: fourPM, weekScored: true))
     }
 
+    @Test func liveBoardRefreshNeverReplacesVisibleCards() {
+        #expect(boardRefreshPresentation(lockedCardCount: 12, loading: true, errorMessage: nil) == .content)
+        #expect(boardRefreshPresentation(lockedCardCount: 12, loading: false, errorMessage: "Score feed delayed") == .content)
+        #expect(boardRefreshPresentation(lockedCardCount: 0, loading: true, errorMessage: nil) == .initialLoading)
+        #expect(boardRefreshPresentation(lockedCardCount: 0, loading: false, errorMessage: "Board unavailable") == .blockingError)
+        #expect(boardRefreshPresentation(lockedCardCount: 0, loading: false, errorMessage: nil) == .empty)
+    }
+
+    @Test func gameBoardSeparatesWaitingLiveAndFinalGames() {
+        #expect(boardGameStage(score: nil) == .waiting)
+        #expect(boardGameStage(score: SyncedFootballScore(homeScore: 14, awayScore: 10, completed: false)) == .live)
+        #expect(boardGameStage(score: SyncedFootballScore(homeScore: 24, awayScore: 17, completed: true)) == .final)
+    }
+
+    @Test func startedFootballEventWithoutScoresStillAppearsLive() {
+        let event = FootballScoreEvent(
+            id: "live-no-score",
+            commenceTime: "2026-09-06T23:45:00Z",
+            completed: false,
+            homeTeam: "Ole Miss Rebels",
+            awayTeam: "Louisville Cardinals",
+            scores: [],
+            lastUpdate: nil
+        )
+        let now = ISO8601DateFormatter().date(from: "2026-09-06T23:53:00Z")!
+        let score = syncedFootballScore(event: event, now: now)
+
+        #expect(score != nil)
+        #expect(score?.scoreAvailable == false)
+        #expect(boardGameStage(score: score) == .live)
+    }
+
+    @Test func futureFootballEventWithoutScoresRemainsWaiting() {
+        let event = FootballScoreEvent(
+            id: "future-no-score",
+            commenceTime: "2026-09-07T23:45:00Z",
+            completed: false,
+            homeTeam: "Ole Miss Rebels",
+            awayTeam: "Louisville Cardinals",
+            scores: [],
+            lastUpdate: nil
+        )
+        let now = ISO8601DateFormatter().date(from: "2026-09-06T23:53:00Z")!
+
+        #expect(syncedFootballScore(event: event, now: now) == nil)
+    }
+
+    @Test func finalGameHighlightsTheTeamThatCoveredNotTheStraightUpWinner() {
+        let game = CardGame(
+            id: UUID(),
+            sortOrder: 0,
+            awayTeam: "Alabama Crimson Tide",
+            homeTeam: "Georgia Bulldogs",
+            spread: 7.5,
+            favorite: "home",
+            startTime: "2026-09-05T16:00:00Z",
+            awayRank: 3,
+            homeRank: 1,
+            isRivalry: false
+        )
+        let score = SyncedFootballScore(homeScore: 3, awayScore: 0, completed: true)
+
+        #expect(footballCoverWinnerSide(game: game, score: score) == "away")
+        #expect(footballCoverWinnerSide(game: game, score: SyncedFootballScore(homeScore: 10, awayScore: 0, completed: true)) == "home")
+        #expect(footballCoverWinnerSide(game: game, score: SyncedFootballScore(homeScore: 10, awayScore: 0, completed: false)) == nil)
+    }
+
     @Test func postgresKickoffTimestampDrivesLockedHomeState() {
         let value = "2026-08-16 16:43:41.278784+00"
         #expect(footballKickoffDate(value) != nil)
+    }
+
+    @Test func submittedPickKickoffIncludesDayDateTimeAndZone() throws {
+        let eastern = try #require(TimeZone(identifier: "America/New_York"))
+        let label = try #require(footballKickoffLabel("2026-09-05T16:00:00Z", timeZone: eastern))
+        #expect(label == "SAT, SEP 5 · 12:00 PM EDT")
+        #expect(footballKickoffLabel(nil, timeZone: eastern) == nil)
     }
 
     @Test func rivalryTracksTheClosestLiveStanding() {
@@ -259,6 +747,38 @@ struct WarRoomTests {
         #expect(LiveScorecardOfficialState.propStatus(choice: "Yes", officialResult: nil, points: 3) == "PENDING")
         #expect(LiveScorecardOfficialState.propStatus(choice: "Yes", officialResult: "Yes", points: 3) == "HIT +3")
         #expect(LiveScorecardOfficialState.propStatus(choice: "No", officialResult: "Yes", points: 3) == "MISS +0")
+    }
+
+    @Test func nflJdamMissesTheBoundaryAtSevenOfThirteen() {
+        #expect(NflJdamScoring.decisionCount == 13)
+        #expect(NflJdamScoring.successThreshold == 8)
+        #expect(NflJdamScoring.multiplier(correctPicks: 7, usedJdam: true) == 0.5)
+        #expect(NflJdamScoring.adjustedPoints(rawPoints: 17, correctPicks: 7, usedJdam: true) == 9)
+    }
+
+    @Test func nflJdamClearsTheBoundaryAtEightOfThirteen() {
+        #expect(NflJdamScoring.multiplier(correctPicks: 8, usedJdam: true) == 1.5)
+        #expect(NflJdamScoring.adjustedPoints(rawPoints: 17, correctPicks: 8, usedJdam: true) == 26)
+        #expect(NflJdamScoring.adjustedPoints(rawPoints: 17, correctPicks: 13, usedJdam: false) == 17)
+    }
+
+    @Test func nflPostseasonHardwarePresentationUsesOnlyTheAuthoritativeCurrentReceipt() throws {
+        let league = UUID()
+        let user = UUID()
+        let expected = ProfileTrophy(id: UUID(), leagueId: league, seasonYear: 2026, trophyType: "championship", winnerName: "Riley V", winnerUserId: user, subtitle: nil, notes: nil, awardedAt: "2027-02-15T04:00:00Z", trophyDesignId: "nfl_gridiron_crown")
+        let wrongLeague = ProfileTrophy(id: UUID(), leagueId: UUID(), seasonYear: 2026, trophyType: "championship", winnerName: "Riley V", winnerUserId: user, subtitle: nil, notes: nil, awardedAt: "2027-02-15T04:00:00Z", trophyDesignId: "nfl_gridiron_crown")
+        let wrongSeason = ProfileTrophy(id: UUID(), leagueId: league, seasonYear: 2025, trophyType: "toilet_bowl", winnerName: "Riley V", winnerUserId: user, subtitle: nil, notes: nil, awardedAt: "2026-02-15T04:00:00Z", trophyDesignId: "toilet_bowl")
+
+        let selected = try #require(NflPostseasonHardwareSelector.award(
+            from: [wrongLeague, wrongSeason, expected],
+            leagueID: league,
+            seasonKey: 2026,
+            userID: user
+        ))
+
+        #expect(selected.id == expected.id)
+        #expect(NflPostseasonHardwareSelector.title(for: selected) == "NFL FINAL THIRTEEN CHAMPION")
+        #expect(NflPostseasonHardwareSelector.presentationKey(for: selected).contains(selected.id.uuidString.lowercased()))
     }
 
     private func standing(name: String, points: Int, id: Int) -> Standing {

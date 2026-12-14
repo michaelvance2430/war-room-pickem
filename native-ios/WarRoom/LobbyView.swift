@@ -29,6 +29,53 @@ struct LobbyRoom: Decodable, Identifiable, Sendable {
     }
 }
 
+struct LobbySportRoomSection: Identifiable {
+    let id: String
+    let title: String
+    let rooms: [LobbyRoom]
+}
+
+enum LobbySportRoomGrouping {
+    private static let preferredOrder = ["cfb", "nfl", "ncaam", "ncaaw", "nhl"]
+
+    static func sections(for rooms: [LobbyRoom]) -> [LobbySportRoomSection] {
+        let grouped = Dictionary(grouping: rooms) { normalizedSportId($0.sportId) }
+        return grouped.keys.sorted { lhs, rhs in
+            let leftIndex = preferredOrder.firstIndex(of: lhs) ?? preferredOrder.count
+            let rightIndex = preferredOrder.firstIndex(of: rhs) ?? preferredOrder.count
+            return leftIndex == rightIndex ? lhs < rhs : leftIndex < rightIndex
+        }.map { sportId in
+            LobbySportRoomSection(
+                id: sportId,
+                title: title(for: sportId),
+                rooms: (grouped[sportId] ?? []).sorted {
+                    $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                }
+            )
+        }
+    }
+
+    private static func normalizedSportId(_ sportId: String) -> String {
+        switch sportId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "ncaaf", "ncaafb": return "cfb"
+        case "mens", "men", "mens_fieldhouse": return "ncaam"
+        case "womens", "women", "womens_fieldhouse": return "ncaaw"
+        default: return sportId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+    }
+
+    private static func title(for sportId: String) -> String {
+        switch sportId {
+        case "cfb": return "COLLEGE FOOTBALL"
+        case "nfl": return "NFL"
+        case "ncaam": return "MEN'S FIELDHOUSE"
+        case "ncaaw": return "WOMEN'S FIELDHOUSE"
+        case "nhl": return "NHL"
+        default: return sportId.uppercased()
+        }
+    }
+}
+
 struct LobbyPlayerLeader: Decodable, Identifiable, Sendable {
     let userId: UUID?
     let gameHandle: String
@@ -220,7 +267,7 @@ extension SupabaseAPI {
                 "p_sport_id": sportId,
                 "p_list_as_open": visibility == "public",
                 "p_crystal_ball_enabled": crystalBallEnabled,
-                "p_current_week": SportIdentity(sportId).openingWeek,
+                "p_current_week": LeagueWeekPolicy.currentWeek(sportId: sportId),
                 "p_cut_percent": 50,
                 "p_max_human_members": maxMembers,
                 "p_late_join_policy": "reinforcement_credit"
@@ -254,7 +301,7 @@ struct LobbyView: View {
     @State private var loading = true
     @State private var busyRoom: UUID?
     @State private var notice: String?
-    @State private var expansionSport = "football"
+    @State private var collapsedSportSections: Set<String> = []
 
     private var publicRooms: [LobbyRoom] { rooms.filter { $0.accessMode == "public" } }
     private var privateRooms: [LobbyRoom] { rooms.filter { $0.accessMode == "private" } }
@@ -269,20 +316,17 @@ struct LobbyView: View {
             ScrollView {
                 VStack(spacing: 17) {
                     titleBlock
-                    expansionTabs
-                    if expansionSport == "football" {
-                        createLeagueDoor
-                        inviteCodeDoor
-                        playerBoard
-                        crewBoard
-                        roomDoors
-                        if let selection { roomList(title: selection) }
-                        if let notice {
-                            Text(notice).font(.footnote.weight(.bold)).foregroundStyle(.yellow)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(13)
-                                .background(.yellow.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
-                                .overlay(RoundedRectangle(cornerRadius: 13).stroke(.yellow.opacity(0.32)))
-                        }
+                    createLeagueDoor
+                    inviteCodeDoor
+                    playerBoard
+                    crewBoard
+                    roomDoors
+                    if let selection { roomList(title: selection) }
+                    if let notice {
+                        Text(notice).font(.footnote.weight(.bold)).foregroundStyle(.yellow)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(13)
+                            .background(.yellow.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                            .overlay(RoundedRectangle(cornerRadius: 13).stroke(.yellow.opacity(0.32)))
                     }
                     Text("YOU BROWSE FIRST. A SEAT IS NEVER ASSIGNED UNTIL YOU CHOOSE A ROOM.")
                         .font(.system(size: 8, weight: .black)).tracking(1.15).foregroundStyle(.white.opacity(0.35))
@@ -299,43 +343,6 @@ struct LobbyView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .tint(.green)
         .task { await load() }
-    }
-
-    private var expansionTabs: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                expansionTab("FOOTBALL", icon: "football.fill", key: "football", color: .green)
-                expansionTab("FIELDHOUSE", icon: "basketball.fill", key: "fieldhouse", color: .orange)
-            }
-            if expansionSport == "fieldhouse" {
-                VStack(spacing: 8) {
-                    Label("FIELDHOUSE · COMING SOON", systemImage: "basketball.fill")
-                        .font(.headline.weight(.black)).foregroundStyle(.orange)
-                    Text("NCAA basketball rooms are being built now. Football remains live while we finish the Fieldhouse season.")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.62)).multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity).padding(16)
-                .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(.orange.opacity(0.42)))
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .accessibilityElement(children: .contain)
-    }
-
-    private func expansionTab(_ title: String, icon: String, key: String, color: Color) -> some View {
-        let selected = expansionSport == key
-        return Button {
-            withAnimation(.snappy) { expansionSport = key }
-        } label: {
-            Label(title, systemImage: icon)
-                .font(.caption.weight(.black)).frame(maxWidth: .infinity).padding(.vertical, 12)
-                .foregroundStyle(selected ? .black : color)
-                .background(selected ? color : color.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
-                .overlay(RoundedRectangle(cornerRadius: 13).stroke(color.opacity(selected ? 0 : 0.42)))
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint(key == "fieldhouse" ? "Shows Fieldhouse availability" : "Shows live football Muster options")
     }
 
     private var titleBlock: some View {
@@ -483,10 +490,65 @@ struct LobbyView: View {
             if selectedRooms.isEmpty {
                 Text("No \(title) rooms are broadcasting yet.").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 18).frame(maxWidth: .infinity)
             } else {
-                ForEach(selectedRooms) { room in roomCard(room) }
+                ForEach(LobbySportRoomGrouping.sections(for: selectedRooms)) { section in
+                    sportSectionHeader(section)
+                    if !collapsedSportSections.contains(section.id) {
+                        ForEach(section.rooms) { room in roomCard(room) }
+                    }
+                }
             }
         }.padding(13).background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 22))
             .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.10)))
+    }
+
+    private func sportSectionHeader(_ section: LobbySportRoomSection) -> some View {
+        let color = sportSectionColor(section.id)
+        let collapsed = collapsedSportSections.contains(section.id)
+        return Button {
+            withAnimation(.snappy) {
+                if collapsed { collapsedSportSections.remove(section.id) }
+                else { collapsedSportSections.insert(section.id) }
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: sportSectionIcon(section.id))
+                Text(section.title)
+                Spacer()
+                Text("\(section.rooms.count) \(section.rooms.count == 1 ? "ROOM" : "ROOMS")")
+                    .foregroundStyle(.white.opacity(0.42))
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.caption.weight(.black))
+            }
+            .font(.system(size: 10, weight: .black)).tracking(1.1)
+            .foregroundStyle(color)
+            .padding(.horizontal, 11).padding(.vertical, 10)
+            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(color.opacity(0.40)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(section.title), \(section.rooms.count) \(section.rooms.count == 1 ? "room" : "rooms")")
+        .accessibilityHint(collapsed ? "Expands this sport" : "Collapses this sport")
+        .padding(.top, 5)
+    }
+
+    private func sportSectionColor(_ sportId: String) -> Color {
+        switch sportId {
+        case "cfb": return .green
+        case "nfl": return .cyan
+        case "ncaam": return .orange
+        case "ncaaw": return .pink
+        case "nhl": return .blue
+        default: return .white
+        }
+    }
+
+    private func sportSectionIcon(_ sportId: String) -> String {
+        switch sportId {
+        case "cfb", "nfl": return "football.fill"
+        case "ncaam", "ncaaw": return "basketball.fill"
+        case "nhl": return "hockey.puck.fill"
+        default: return "sportscourt.fill"
+        }
     }
 
     private func roomCard(_ room: LobbyRoom) -> some View {
@@ -775,14 +837,17 @@ struct JoinByCodeView: View {
     }
 }
 
+enum LeagueCreationDefaults {
+    static let maxMembers = 100
+}
+
 struct CreateLeagueView: View {
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var sportId = "cfb"
     @State private var visibility = "private"
-    @State private var crystalBallEnabled = true
-    @State private var maxMembers = 16
+    @State private var maxMembers = LeagueCreationDefaults.maxMembers
     @State private var creating = false
     @State private var errorMessage: String?
     @State private var createdCode: String?
@@ -812,12 +877,13 @@ struct CreateLeagueView: View {
                     }.createLeaguePanel()
 
                     VStack(alignment: .leading, spacing: 11) {
-                        createLabel("FOOTBALL DESK")
+                        createLabel("SPORT DESK")
                         Picker("Sport", selection: $sportId) {
-                            Text("CFB · SATURDAY").tag("cfb")
-                            Text("NFL · SUNDAY").tag("nfl")
-                        }.pickerStyle(.segmented)
-                        Text(sportId == "nfl" ? "Starts at NFL Week 1. No preseason." : "Starts at the CFB opening week.")
+                            ForEach(FieldhouseReleaseGate.leagueCreationSportIDs, id: \.self) { sportID in
+                                Text(sportDeskLabel(sportID)).tag(sportID)
+                            }
+                        }.pickerStyle(.menu).tint(SportIdentity(sportId).accent)
+                        Text(sportDetail)
                             .font(.caption).foregroundStyle(.white.opacity(0.45))
                     }.createLeaguePanel()
 
@@ -834,8 +900,21 @@ struct CreateLeagueView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         createLabel("ROOM RULES")
                         Stepper("\(maxMembers) PLAYER SEATS", value: $maxMembers, in: 2...100, step: 2).font(.subheadline.weight(.black))
-                        Toggle("CRYSTAL BALL", isOn: $crystalBallEnabled).font(.subheadline.weight(.black)).tint(.green)
+                        Label("CRYSTAL BALL · REQUIRED", systemImage: "sparkles")
+                            .font(.subheadline.weight(.black)).foregroundStyle(.green)
                     }.createLeaguePanel()
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Label("PERMANENT HARDWARE RULE", systemImage: "trophy.fill")
+                            .font(.caption.weight(.black)).tracking(1.1).foregroundStyle(.orange)
+                        Text("Four active players are required for trophies to become permanent profile hardware.")
+                            .font(.subheadline.weight(.bold)).foregroundStyle(.white)
+                        Text("Active means locking picks in at least 75% of the player’s eligible season, with a four-card minimum. Smaller or inactive rooms remain playable as Demo leagues, but award no permanent hardware.")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.66))
+                    }
+                    .padding(14)
+                    .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                    .overlay(RoundedRectangle(cornerRadius: 13).stroke(.orange.opacity(0.48)))
 
                     if let errorMessage {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -861,6 +940,23 @@ struct CreateLeagueView: View {
     }
 
     private var canCreate: Bool { !cleanName.isEmpty && cleanName.count <= 80 }
+    private func sportDeskLabel(_ sportID: String) -> String {
+        switch sportID {
+        case "nfl": return "NFL · SUNDAY"
+        case "ncaam": return "FIELDHOUSE · NCAAM"
+        case "ncaaw": return "FIELDHOUSE · NCAAW"
+        default: return "CFB · SATURDAY"
+        }
+    }
+
+    private var sportDetail: String {
+        switch sportId {
+        case "nfl": return "Starts in the current NFL week. No preseason."
+        case "ncaam": return "Men’s Division I basketball · ten-game Monday–Sunday cards."
+        case "ncaaw": return "Women’s Division I basketball · ten-game Monday–Sunday cards."
+        default: return "Starts in the current CFB week, even when the room opens midseason."
+        }
+    }
     private func createLabel(_ text: String) -> some View {
         Text(text).font(.system(size: 8, weight: .black)).tracking(1.6).foregroundStyle(.green)
     }
@@ -872,7 +968,7 @@ struct CreateLeagueView: View {
         do {
             let created = try await SupabaseAPI.createLeague(
                 token: token, name: cleanName, sportId: sportId, visibility: visibility,
-                crystalBallEnabled: crystalBallEnabled, maxMembers: maxMembers
+                crystalBallEnabled: true, maxMembers: maxMembers
             )
             createdCode = created.code
             auth.selectLeague(created.leagueId)

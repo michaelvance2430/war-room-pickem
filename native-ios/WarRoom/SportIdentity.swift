@@ -1,4 +1,159 @@
 import SwiftUI
+import os
+
+enum SeasonCardBuildGate {
+    static let eastern = TimeZone(identifier: "America/New_York")!
+    private struct AuthorityState: Sendable {
+        var bySport: [String: SportSeasonWindow] = [:]
+        var completedLookups: Set<String> = []
+        var cardByKey: [String: SportCardWindow] = [:]
+        var completedCardLookups: Set<String> = []
+    }
+    private static let authorityState = OSAllocatedUnfairLock(initialState: AuthorityState())
+
+    private static func date(_ year: Int, _ month: Int, _ day: Int) -> Date? {
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = eastern
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = 0
+        return components.date
+    }
+
+    static func recordServerAuthority(_ window: SportSeasonWindow?, sportId: String) {
+        let normalized = SportIdentity(sportId).sportId
+        authorityState.withLock { state in
+            state.completedLookups.insert(normalized)
+            state.bySport[normalized] = window
+        }
+    }
+
+    static func recordServerFailure(sportId: String) {
+        let normalized = SportIdentity(sportId).sportId
+        authorityState.withLock { state in
+            state.completedLookups.remove(normalized)
+            state.bySport.removeValue(forKey: normalized)
+        }
+    }
+
+    static func recordServerCardAuthority(_ window: SportCardWindow?, sportId: String, week: Int) {
+        let key = cardKey(sportId: sportId, week: week)
+        authorityState.withLock { state in
+            state.completedCardLookups.insert(key)
+            state.cardByKey[key] = window
+        }
+    }
+
+    static func recordServerCardFailure(sportId: String, week: Int) {
+        let key = cardKey(sportId: sportId, week: week)
+        authorityState.withLock { state in
+            state.completedCardLookups.remove(key)
+            state.cardByKey.removeValue(forKey: key)
+        }
+    }
+
+    static func firstScheduledDay(sportId: String, week: Int) -> Date? {
+        let normalized = SportIdentity(sportId).sportId
+        let cardAuthority = serverCardAuthority(sportId: normalized, week: week)
+        if cardAuthority.lookupCompleted {
+            return footballKickoffDate(cardAuthority.window?.firstGameAt)
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = eastern
+        switch normalized {
+        case "cfb":
+            let fixed: [Int: Date?] = [
+                0: date(2026, 8, 27), 1: date(2026, 9, 3),
+                15: date(2026, 12, 18), 16: date(2026, 12, 31),
+                17: date(2027, 1, 8), 18: date(2027, 1, 18),
+            ]
+            if let value = fixed[week] { return value }
+            guard (2...14).contains(week), let weekTwo = date(2026, 9, 8) else { return nil }
+            return calendar.date(byAdding: .day, value: (week - 2) * 7, to: weekTwo)
+        case "nfl":
+            let fixed: [Int: Date?] = [
+                19: date(2027, 1, 16), 20: date(2027, 1, 23),
+                21: date(2027, 1, 31), 22: date(2027, 2, 14),
+            ]
+            if let value = fixed[week] { return value }
+            guard (1...18).contains(week), let weekOne = date(2026, 9, 10) else { return nil }
+            return calendar.date(byAdding: .day, value: (week - 1) * 7, to: weekOne)
+        case "cbb", "ncaam", "ncaaw":
+            guard week >= 1, let windowOne = date(2026, 11, 2) else { return nil }
+            return calendar.date(byAdding: .day, value: (week - 1) * 7, to: windowOne)
+        default:
+            return nil
+        }
+    }
+
+    static func unlockDate(sportId: String, week: Int) -> Date? {
+        guard let start = firstScheduledDay(sportId: sportId, week: week) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = eastern
+        return calendar.date(byAdding: .day, value: -7, to: start)
+    }
+
+    static func allowsBuild(sportId: String, week: Int, at date: Date = Date()) -> Bool {
+        let normalized = SportIdentity(sportId).sportId
+        let authority = serverCardAuthority(sportId: normalized, week: week)
+        if authority.lookupCompleted, authority.window == nil {
+            return false
+        }
+        // Football callers pass the league’s current week. Bowl selection opens on phase advance.
+        if normalized == "cfb" && week == 15 { return true }
+        guard let unlock = unlockDate(sportId: sportId, week: week) else { return false }
+        return date >= unlock
+    }
+
+    static func lockedMessage(sportId: String, week: Int) -> String {
+        let normalized = SportIdentity(sportId).sportId
+        let authority = serverCardAuthority(sportId: normalized, week: week)
+        if authority.lookupCompleted, authority.window == nil {
+            return "SEASON DATE PENDING · ODDS DESK STAYS LOCKED"
+        }
+        guard let unlock = unlockDate(sportId: sportId, week: week) else {
+            return "Card building is unavailable for this sport."
+        }
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = eastern
+        formatter.dateFormat = "MMM d, yyyy"
+        let estimateMarker = authority.window?.isEstimated == true ? "~ " : ""
+        return "PAGE OPENS \(estimateMarker)\(formatter.string(from: unlock).uppercased()) · 7 DAYS BEFORE WEEK \(week)'S FIRST GAME"
+    }
+
+    private static func serverAuthority(for sportId: String) -> (lookupCompleted: Bool, window: SportSeasonWindow?) {
+        authorityState.withLock { state in
+            (state.completedLookups.contains(sportId), state.bySport[sportId])
+        }
+    }
+
+    private static func serverCardAuthority(sportId: String, week: Int) -> (lookupCompleted: Bool, window: SportCardWindow?) {
+        let key = cardKey(sportId: sportId, week: week)
+        return authorityState.withLock { state in
+            (state.completedCardLookups.contains(key), state.cardByKey[key])
+        }
+    }
+
+    private static func cardKey(sportId: String, week: Int) -> String {
+        "\(SportIdentity(sportId).sportId):\(week)"
+    }
+}
+
+enum LeagueWeekPolicy {
+    static func currentWeek(sportId: String, at date: Date = Date()) -> Int {
+        let identity = SportIdentity(sportId)
+        let lastRegularWeek = identity.isNFL ? 18 : (identity.isFieldhouse ? 18 : 14)
+        return stride(from: lastRegularWeek, through: identity.openingWeek, by: -1)
+            .first { week in
+                guard let start = SeasonCardBuildGate.firstScheduledDay(sportId: identity.sportId, week: week) else { return false }
+                return start <= date
+            } ?? identity.openingWeek
+    }
+}
 
 enum CfbWeekTimeline {
     /// ESPN's 2026 regular-season week buckets roll Tuesday through Monday.
@@ -92,10 +247,20 @@ struct SportIdentity {
     }
 
     var isNFL: Bool { sportId == "nfl" }
-    var accent: Color { isNFL ? .cyan : .yellow }
-    var secondaryAccent: Color { isNFL ? .blue : .green }
-    var gameDay: String { isNFL ? "SUNDAY" : "SATURDAY" }
-    var openingWeek: Int { isNFL ? 1 : 0 }
+    var isFieldhouse: Bool { ["cbb", "ncaam", "ncaaw"].contains(sportId) }
+    var isNCAAW: Bool { sportId == "ncaaw" }
+    var accent: Color {
+        if isNCAAW { return Color(red: 0.25, green: 0.92, blue: 0.86) }
+        if isFieldhouse { return .orange }
+        return isNFL ? .cyan : .yellow
+    }
+    var secondaryAccent: Color {
+        if isNCAAW { return Color(red: 0.84, green: 0.32, blue: 1.0) }
+        if isFieldhouse { return Color(red: 1.0, green: 0.32, blue: 0.08) }
+        return isNFL ? .blue : .green
+    }
+    var gameDay: String { isFieldhouse ? "MONDAY–SUNDAY" : (isNFL ? "SUNDAY" : "SATURDAY") }
+    var openingWeek: Int { isFieldhouse || isNFL ? 1 : 0 }
 
     var boardKicker: String { isNFL ? "SUNDAY INTELLIGENCE" : "DECLASSIFIED" }
     var boardTitle: String { isNFL ? "THE SUNDAY BOARD" : "THE BOARD" }
@@ -116,7 +281,7 @@ struct SportIdentity {
             case "west": return "NFC WEST"
             default: return "AFC EAST"
             }
-        case "cbb":
+        case "cbb", "ncaam", "ncaaw":
             switch stored {
             case "south": return "SOUTH"
             case "east": return "EAST"

@@ -1,6 +1,18 @@
 
 import SwiftUI
 import UIKit
+import PhotosUI
+
+enum SeasonOpeningPolicy {
+    static func storageKey(userID: UUID, sportID: String, week: Int) -> String {
+        [
+            "warroom", "opening", "seen",
+            userID.uuidString,
+            sportID.lowercased(),
+            String(week)
+        ].joined(separator: ".")
+    }
+}
 
 struct RootView: View {
     @EnvironmentObject private var auth: AuthStore
@@ -8,12 +20,23 @@ struct RootView: View {
     // ContentView is rebuilt when the active league changes; keeping the flag
     // here prevents a league switch from replaying the launch film.
     @State private var showOpening: Bool
-    @State private var pendingNotificationDestination: String?
+    @State private var pendingNotificationDestination: WarRoomNotificationRoute?
+    @State private var suppressOpeningForLaunch: Bool
+    @State private var pendingLeagueInvite: PendingLeagueInvite?
 
     init() {
-        let destination = WarRoomNotificationCenter.takePendingDestination()
-        _showOpening = State(initialValue: destination == nil)
+        // Keep the system back control readable against every sport skin. The
+        // navigation bar sits directly below the app-wide incident banner.
+        UINavigationBar.appearance().tintColor = .white
+        let destination = WarRoomNotificationCenter.takePendingRoute()
+        // The weekly presentation decision is made only after the active league
+        // and week are known. Notification launches always bypass the film.
+        _showOpening = State(initialValue: false)
         _pendingNotificationDestination = State(initialValue: destination)
+        _suppressOpeningForLaunch = State(initialValue: destination != nil)
+        // A signed-out invite is retained by LeagueInviteRouter and presented
+        // only after authentication succeeds.
+        _pendingLeagueInvite = State(initialValue: nil)
     }
 
     var body: some View {
@@ -23,19 +46,33 @@ struct RootView: View {
             } else if auth.user == nil {
                 LoginView()
             } else {
-                MembershipGateView(showOpening: $showOpening, pendingNotificationDestination: $pendingNotificationDestination)
+                MembershipGateView(
+                    showOpening: $showOpening,
+                    pendingNotificationDestination: $pendingNotificationDestination,
+                    suppressOpeningForLaunch: $suppressOpeningForLaunch
+                )
             }
         }
         .preferredColorScheme(.dark)
+        .onOpenURL { url in
+            guard let invite = LeagueInviteRouter.parse(url) else { return }
+            LeagueInviteRouter.store(invite)
+            pendingLeagueInvite = auth.user == nil ? nil : invite
+            suppressOpeningForLaunch = true
+            showOpening = false
+        }
+        .task(id: auth.user?.id) {
+            guard auth.user != nil, let invite = LeagueInviteRouter.pending() else { return }
+            pendingLeagueInvite = invite
+            suppressOpeningForLaunch = true
+            showOpening = false
+        }
+        .sheet(item: $pendingLeagueInvite) { invite in
+            DirectLeagueInviteView(invite: invite).environmentObject(auth)
+        }
         .task(id: auth.token) {
             guard auth.token != nil else { return }
             await auth.maintainSession()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .warRoomNotificationDestination)) { notification in
-            showOpening = false
-            if let destination = notification.object as? String {
-                pendingNotificationDestination = destination
-            }
         }
     }
 }
@@ -43,7 +80,8 @@ struct RootView: View {
 private struct MembershipGateView: View {
     @EnvironmentObject private var auth: AuthStore
     @Binding var showOpening: Bool
-    @Binding var pendingNotificationDestination: String?
+    @Binding var pendingNotificationDestination: WarRoomNotificationRoute?
+    @Binding var suppressOpeningForLaunch: Bool
     @State private var state: MembershipState = .loading
 
     private enum MembershipState: Equatable {
@@ -66,7 +104,11 @@ private struct MembershipGateView: View {
                     ProgressView("Checking the roster…").tint(.green)
                 }
             case .member:
-                ContentView(showOpening: $showOpening, pendingNotificationDestination: $pendingNotificationDestination)
+                ContentView(
+                    showOpening: $showOpening,
+                    pendingNotificationDestination: $pendingNotificationDestination,
+                    suppressOpeningForLaunch: $suppressOpeningForLaunch
+                )
             case .rookie:
                 RookieMusterShell()
             case .failed(let message):
@@ -84,6 +126,7 @@ private struct MembershipGateView: View {
                 }
             }
         }
+        .accountSettingsAccess()
         .task(id: refreshKey) { await loadMemberships() }
     }
 
@@ -93,6 +136,39 @@ private struct MembershipGateView: View {
         do {
             let token = try await auth.validAccessToken()
             let memberships = try await SupabaseAPI.leagueMemberships(token: token, userId: user.id)
+            if let active = memberships.first(where: { $0.leagueId == auth.selectedLeagueId }) ?? memberships.first {
+                do {
+                    let window = try await SupabaseAPI.relevantSportSeasonWindow(
+                        token: token,
+                        sportId: active.leagues.sportId
+                    )
+                    SeasonCardBuildGate.recordServerAuthority(window, sportId: active.leagues.sportId)
+                    let cardWindow: SportCardWindow?
+                    if let window {
+                        cardWindow = try await SupabaseAPI.sportCardWindow(
+                            token: token,
+                            sportId: active.leagues.sportId,
+                            seasonKey: window.seasonKey,
+                            week: active.leagues.currentWeek
+                        )
+                    } else {
+                        cardWindow = nil
+                    }
+                    SeasonCardBuildGate.recordServerCardAuthority(
+                        cardWindow,
+                        sportId: active.leagues.sportId,
+                        week: active.leagues.currentWeek
+                    )
+                } catch {
+                    // Build 21 ships before the review-only calendar table. Until
+                    // that schema is approved, preserve the validated local gate.
+                    SeasonCardBuildGate.recordServerFailure(sportId: active.leagues.sportId)
+                    SeasonCardBuildGate.recordServerCardFailure(
+                        sportId: active.leagues.sportId,
+                        week: active.leagues.currentWeek
+                    )
+                }
+            }
             state = memberships.isEmpty ? .rookie : .member
         } catch {
             state = .failed(error.localizedDescription)
@@ -112,7 +188,7 @@ private struct RookieMusterShell: View {
                             NavigationLink {
                                 SafetyAndSupportView()
                             } label: {
-                                Label("Privacy & Safety", systemImage: "hand.raised.fill")
+                                Label("Account Settings · Delete Account", systemImage: "person.crop.circle")
                             }
                             Button(role: .destructive) { auth.signOut() } label: {
                                 Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
@@ -131,7 +207,8 @@ struct ContentView: View {
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.scenePhase) private var scenePhase
     @Binding var showOpening: Bool
-    @Binding var pendingNotificationDestination: String?
+    @Binding var pendingNotificationDestination: WarRoomNotificationRoute?
+    @Binding var suppressOpeningForLaunch: Bool
     @State private var selectedTab = 0
     @State private var tabRootIds = (0..<5).map { _ in UUID() }
     @State private var picksKickoff: Date?
@@ -139,6 +216,10 @@ struct ContentView: View {
     @State private var platformStatus: PlatformStatus?
     @State private var showingNotificationPrimer = false
     @State private var showingPushAnnouncements = false
+    @State private var notificationDispatchTarget: NotificationDispatchTarget?
+    @State private var fieldhouseNotificationDestination: WarRoomNotificationRoute?
+    @State private var availableUpdate: AppStoreRelease?
+    @State private var dismissedUpdateID: String?
     @AppStorage("warroom.notifications.primer-seen") private var notificationPrimerSeen = false
     @AppStorage("warroom.activeSportId") private var activeSportId = "cfb"
 
@@ -152,8 +233,77 @@ struct ContentView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            Group {
+                if FieldhouseReleaseGate.shouldRoute(sportID: activeSportId) {
+                    FieldhouseAuthenticatedContainer(notificationDestination: $fieldhouseNotificationDestination)
+                } else {
+                    standardFootballExperience
+                }
+            }
+        }
+        .overlay {
+            if let availableUpdate {
+                AppStoreUpdatePrompt(release: availableUpdate) {
+                    dismissedUpdateID = availableUpdate.id
+                    self.availableUpdate = nil
+                }
+            }
+        }
+        .task(id: auth.selectedLeagueId) { await refreshActiveSport() }
+        .task(id: auth.user?.id) { await prepareNotifications() }
+        .task(id: auth.user?.id) { await refreshAppStoreUpdate() }
+        .task(id: auth.user?.id) {
+            if let destination = pendingNotificationDestination ?? WarRoomNotificationCenter.takePendingRoute() {
+                pendingNotificationDestination = nil
+                _ = WarRoomNotificationCenter.takePendingRoute()
+                await handleNotificationDestination(destination)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .warRoomNotificationDestination)) { notification in
+            guard let destination = notification.object as? WarRoomNotificationRoute else { return }
+            _ = WarRoomNotificationCenter.takePendingRoute()
+            Task { await handleNotificationDestination(destination) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .warRoomDeviceTokenChanged)) { _ in
+            Task { await registerPushToken() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task {
+                    await refreshAppStoreUpdate()
+                    await prepareNotifications()
+                }
+            }
+        }
+        .sheet(isPresented: $showingPushAnnouncements) { NavigationStack { AnnouncementsView() } }
+        .sheet(item: $notificationDispatchTarget) { target in
+            NavigationStack {
+                GazetteView(membership: target.membership, initialWeek: target.week)
+            }
+        }
+        .alert("Stay ahead of the lock", isPresented: $showingNotificationPrimer) {
+            Button("Not now", role: .cancel) { notificationPrimerSeen = true }
+            Button("Enable alerts") {
+                notificationPrimerSeen = true
+                Task {
+                    if await WarRoomNotificationCenter.requestAuthorization() {
+                        await registerPushToken()
+                    }
+                }
+            }
+        } message: {
+            Text("War Room can alert you when a card or tournament round opens, before picks lock, when results are in, and when your commissioner posts an announcement. You can change this anytime in Settings.")
+        }
+    }
+
+    private var standardFootballExperience: some View {
         ZStack {
-            TabView(selection: tabSelection) {
+            VStack(spacing: 0) {
+                if let status = platformStatus, status.incidentActive {
+                    PlatformIncidentBanner(message: status.incidentMessage)
+                }
+                TabView(selection: tabSelection) {
                 NavigationStack {
                     HomeView(
                         onOpenPicks: { openTab(1) },
@@ -164,28 +314,24 @@ struct ContentView: View {
                     .id(tabRootIds[0])
                     .tabItem { Label("Home", systemImage: "house.fill") }
                     .tag(0)
-                PicksView(onKickoffLoaded: { picksKickoff = $0 })
+                PicksView(onKickoffLoaded: { picksKickoff = $0 }, onBack: { openTab(0) })
                     .id(tabRootIds[1])
                     .tabItem { Label(boardIsOpen ? "Board" : "Picks", systemImage: boardIsOpen ? "rectangle.grid.2x2.fill" : "checkmark.seal.fill") }
                     .tag(1)
-                StandingsView()
+                StandingsView(onBack: { openTab(0) })
                     .id(tabRootIds[2])
                     .tabItem { Label("Standings", systemImage: "list.number") }
                     .tag(2)
-                LockerRoomView()
+                LockerRoomView(onBack: { openTab(0) })
                     .id(tabRootIds[3])
                     .tabItem { Label("Locker", systemImage: "bubble.left.and.bubble.right.fill") }
                     .tag(3)
-                YouView()
+                YouView(onBack: { openTab(0) })
                     .id(tabRootIds[4])
                     .tabItem { Label("You", systemImage: "person.crop.circle.fill") }
                     .tag(4)
-            }
-            .tint(activeSportId == "nfl" ? .cyan : .green)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if let status = platformStatus, status.incidentActive {
-                    PlatformIncidentBanner(message: status.incidentMessage)
                 }
+                .tint(activeSportId == "nfl" ? .cyan : .green)
             }
             if showOpening {
                 SeasonOpeningView(isPresented: $showOpening)
@@ -198,39 +344,13 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .task(id: auth.user?.id) { await recordAppOpenDiscoveries() }
-        .task(id: auth.selectedLeagueId) { await refreshActiveSport() }
         .task(id: auth.user?.id) { await refreshPlatformStatus() }
-        .task(id: auth.user?.id) { await prepareNotifications() }
-        .task(id: auth.user?.id) {
-            if let destination = pendingNotificationDestination ?? WarRoomNotificationCenter.takePendingDestination() {
-                pendingNotificationDestination = nil
-                // The in-memory launch route wins, but always clear its persisted
-                // handoff too so a later cold launch cannot replay the same tap.
-                _ = WarRoomNotificationCenter.takePendingDestination()
-                handleNotificationDestination(destination)
+        .onReceive(NotificationCenter.default.publisher(for: .warRoomProfilePhotoChanged)) { _ in
+            // Keep the profile editor in place, but force every other retained
+            // tab to fetch the new global account portrait on next selection.
+            for index in tabRootIds.indices where index != selectedTab {
+                tabRootIds[index] = UUID()
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .warRoomNotificationDestination)) { notification in
-            guard let destination = notification.object as? String else { return }
-            _ = WarRoomNotificationCenter.takePendingDestination()
-            handleNotificationDestination(destination)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .warRoomDeviceTokenChanged)) { _ in
-            Task { await registerPushToken() }
-        }
-        .sheet(isPresented: $showingPushAnnouncements) { NavigationStack { AnnouncementsView() } }
-        .alert("Stay ahead of the lock", isPresented: $showingNotificationPrimer) {
-            Button("Not now", role: .cancel) { notificationPrimerSeen = true }
-            Button("Enable alerts") {
-                notificationPrimerSeen = true
-                Task {
-                    if await WarRoomNotificationCenter.requestAuthorization() {
-                        await registerPushToken()
-                    }
-                }
-            }
-        } message: {
-            Text("War Room can alert you when a card is built, 12 hours before it locks, one hour before it locks, when results are in, and when your commissioner posts an announcement. You can change this anytime in Settings.")
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await refreshPlatformStatus() } }
@@ -258,6 +378,8 @@ struct ContentView: View {
     @MainActor private func prepareNotifications() async {
         guard auth.user != nil else { return }
         let status = await WarRoomNotificationCenter.authorizationStatus()
+        await syncNotificationPreference(status: status)
+        guard WarRoomNotificationCenter.preferenceEnabled else { return }
         if status == .authorized || status == .provisional {
             UIApplication.shared.registerForRemoteNotifications()
             await registerPushToken()
@@ -267,19 +389,84 @@ struct ContentView: View {
     }
 
     private func registerPushToken() async {
+        guard WarRoomNotificationCenter.preferenceEnabled else { return }
         guard let token = auth.token,
               let user = auth.user,
               let deviceToken = UserDefaults.standard.string(forKey: WarRoomNotificationCenter.deviceTokenKey),
               !deviceToken.isEmpty
         else { return }
-        try? await SupabaseAPI.registerPushDevice(token: token, userId: user.id, deviceToken: deviceToken)
+        try? await SupabaseAPI.registerPushDevice(
+            token: token,
+            userId: user.id,
+            deviceToken: deviceToken,
+            environment: WarRoomNotificationCenter.pushEnvironment
+        )
+    }
+
+    private func syncNotificationPreference(status: UNAuthorizationStatus) async {
+        guard let token = auth.token, let user = auth.user else { return }
+        try? await SupabaseAPI.syncNotificationPreference(
+            token: token,
+            userId: user.id,
+            installationId: WarRoomNotificationCenter.installationId,
+            authorizationStatus: WarRoomNotificationCenter.authorizationStatusName(status),
+            preferenceEnabled: WarRoomNotificationCenter.preferenceEnabled,
+            environment: WarRoomNotificationCenter.pushEnvironment,
+            appBuild: WarRoomNotificationCenter.appBuild
+        )
+    }
+
+    @MainActor private func refreshAppStoreUpdate() async {
+        let release = await AppStoreUpdateChecker.shared.availableRelease()
+        guard release?.id != dismissedUpdateID else { return }
+        availableUpdate = release
     }
 
     private func refreshActiveSport() async {
         guard let token = auth.token, let user = auth.user,
               let active = try? await SupabaseAPI.activeLeague(token: token, userId: user.id, preferredLeagueId: auth.selectedLeagueId)
         else { return }
-        activeSportId = active.leagues.sportId.lowercased() == "nfl" ? "nfl" : "cfb"
+        activeSportId = active.leagues.sportId.lowercased()
+        do {
+            let window = try await SupabaseAPI.relevantSportSeasonWindow(
+                token: token,
+                sportId: active.leagues.sportId
+            )
+            SeasonCardBuildGate.recordServerAuthority(window, sportId: active.leagues.sportId)
+            let cardWindow: SportCardWindow?
+            if let window {
+                cardWindow = try await SupabaseAPI.sportCardWindow(
+                    token: token,
+                    sportId: active.leagues.sportId,
+                    seasonKey: window.seasonKey,
+                    week: active.leagues.currentWeek
+                )
+            } else {
+                cardWindow = nil
+            }
+            SeasonCardBuildGate.recordServerCardAuthority(
+                cardWindow,
+                sportId: active.leagues.sportId,
+                week: active.leagues.currentWeek
+            )
+        } catch {
+            SeasonCardBuildGate.recordServerFailure(sportId: active.leagues.sportId)
+            SeasonCardBuildGate.recordServerCardFailure(
+                sportId: active.leagues.sportId,
+                week: active.leagues.currentWeek
+            )
+        }
+        guard !suppressOpeningForLaunch else { return }
+        let openingKey = SeasonOpeningPolicy.storageKey(
+            userID: user.id,
+            sportID: active.leagues.sportId,
+            week: active.leagues.currentWeek
+        )
+        guard !UserDefaults.standard.bool(forKey: openingKey) else { return }
+        // Record at presentation time so force-quitting during the film does not
+        // make it replay on every launch for the rest of the week.
+        UserDefaults.standard.set(true, forKey: openingKey)
+        showOpening = true
     }
 
     @MainActor private func refreshPlatformStatus() async {
@@ -295,17 +482,58 @@ struct ContentView: View {
         selectedTab = tab
     }
 
-    private func handleNotificationDestination(_ destination: String) {
+    @MainActor private func handleNotificationDestination(_ route: WarRoomNotificationRoute) async {
+        suppressOpeningForLaunch = true
         showOpening = false
-        if destination == "announcements" {
+        if let leagueId = route.leagueId {
+            auth.selectLeague(leagueId)
+            if let user = auth.user,
+               let token = try? await auth.validAccessToken(),
+               let membership = try? await SupabaseAPI.activeLeague(
+                token: token,
+                userId: user.id,
+                preferredLeagueId: leagueId
+               ), membership.leagueId == leagueId {
+                activeSportId = membership.leagues.sportId.lowercased()
+            }
+        }
+        if route.destination == "announcements" {
             openTab(0)
             showingPushAnnouncements = true
-        } else if destination == "picks" {
+            return
+        }
+        if FieldhouseReleaseGate.shouldRoute(sportID: activeSportId) {
+            fieldhouseNotificationDestination = route
+            return
+        }
+        if route.destination == "picks" {
             openTab(1)
-        } else if destination == "results" {
+        } else if route.destination == "results" {
+            guard let leagueId = route.leagueId,
+                  let week = route.week,
+                  let user = auth.user,
+                  let token = try? await auth.validAccessToken(),
+                  let membership = try? await SupabaseAPI.activeLeague(
+                    token: token,
+                    userId: user.id,
+                    preferredLeagueId: leagueId
+                  ),
+                  membership.leagueId == leagueId
+            else { return }
             openTab(0)
+            if let editions = try? await SupabaseAPI.gazetteEditions(token: token, leagueId: leagueId),
+               let edition = editions.first(where: { $0.weekNumber == week }) {
+                DispatchPresentationPolicy.markSeen(edition, userId: user.id, leagueId: leagueId)
+            }
+            notificationDispatchTarget = NotificationDispatchTarget(membership: membership, week: week)
         }
     }
+}
+
+private struct NotificationDispatchTarget: Identifiable {
+    let membership: LeagueMembership
+    let week: Int
+    var id: String { "\(membership.leagueId.uuidString):\(week)" }
 }
 
 private struct PlatformIncidentBanner: View {
@@ -416,6 +644,7 @@ private struct PicksView: View {
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.scenePhase) private var scenePhase
     let onKickoffLoaded: (Date?) -> Void
+    let onBack: () -> Void
     @State private var league: LeagueMembership?
     @State private var memberships: [LeagueMembership] = []
     @State private var card: WeekCard?
@@ -439,7 +668,6 @@ private struct PicksView: View {
     @State private var boardScoreStatus: String?
     @State private var boardLoading = false
     @State private var boardError: String?
-
     var body: some View {
         NavigationStack {
             Group {
@@ -466,6 +694,7 @@ private struct PicksView: View {
                             onEdit: { editingSubmittedCard = true }
                         )
                     } else {
+                        ScrollViewReader { scroll in
                         ZStack {
                         if league?.leagues.sportId.lowercased() == "nfl" { NflHomeBackdrop(phase: .regularSeason) }
                         else { PicksRecruitingBackdrop() }
@@ -490,13 +719,14 @@ private struct PicksView: View {
                                         ready: isComplete(card: card)
                                     )
                                 }
+                                PickFlowCoach(message: nextCommand(card: card), complete: isComplete(card: card), isNFL: league?.leagues.sportId.lowercased() == "nfl")
                                 PickOrderAlert()
                                 if league?.leagues.sportId.lowercased() == "nfl" {
                                     NflSundayOperationsPanel(week: card.weekNumber)
                                 }
-                                if pick == nil,
+                                if pick?.isChaos != true,
                                    card.weekNumber <= (league?.leagues.regularSeasonWeeks ?? 0),
-                                   ["cfb", "nfl"].contains(league?.leagues.sportId.lowercased() ?? "cfb") {
+                                   ["cfb", "nfl", "cbb", "ncaam", "ncaaw"].contains(league?.leagues.sportId.lowercased() ?? "cfb") {
                                     RegularSeasonWeaponPanel(
                                         sportId: league?.leagues.sportId ?? "cfb",
                                         remaining: max(0, 2 - tacticalNukesUsed),
@@ -518,7 +748,7 @@ private struct PicksView: View {
                                     onSide: { setSide($0, for: game.id) },
                                     onConfidence: { setConfidence($0, for: game.id) },
                                     onBestBet: { bestBetGameId = game.id }
-                                )
+                                ).id(game.id)
                             }
                         if let question = card.propQuestion {
                                     if league?.leagues.sportId.lowercased() == "nfl" { NflBroadcastSectionLabel(title: "GAME-DAY PROP", detail: "\(card.propPoints) BONUS POINTS · AUTO-SCORED") }
@@ -577,6 +807,12 @@ private struct PicksView: View {
                         }
                         .refreshable { await load() }
                     }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        ConfidenceUsageStrip(assignments: draft.compactMapValues { $0.confidence }, total: card.cardGames.count) { game in
+                            withAnimation(.easeInOut(duration: 0.25)) { scroll.scrollTo(game, anchor: .top) }
+                        }
+                    }
+                    }
                     }
                 } else {
                     MissingWeekCardView(
@@ -589,12 +825,14 @@ private struct PicksView: View {
                     )
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
             .task(id: auth.selectedLeagueId) { await load() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, !loading {
                     Task { await load(onlyIfWeekChanged: true) }
                 }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { RootBackButton(action: onBack) }
             }
             .task(id: card?.id) {
                 while !Task.isCancelled {
@@ -681,7 +919,7 @@ private struct PicksView: View {
         boardLoading = true
         do {
             async let loadedPicks = SupabaseAPI.weekBoard(token: token, leagueId: league.leagueId, weekNumber: card.weekNumber)
-            async let loadedScores = SupabaseAPI.footballScores(token: token, leagueId: league.leagueId, sportId: league.leagues.sportId)
+            async let loadedScores = SupabaseAPI.footballScores(token: token, leagueId: league.leagueId, sportId: league.leagues.sportId, weekNumber: card.weekNumber)
             boardPicks = try await loadedPicks
             let feed = try await loadedScores
             var matched = 0
@@ -691,13 +929,11 @@ private struct PicksView: View {
                 guard let event = feed.events.first(where: {
                     normalizedFootballTeam($0.homeTeam) == normalizedFootballTeam(game.homeTeam)
                         && normalizedFootballTeam($0.awayTeam) == normalizedFootballTeam(game.awayTeam)
-                }),
-                let home = event.scores.first(where: { normalizedFootballTeam($0.name) == normalizedFootballTeam(event.homeTeam) }).flatMap({ Int($0.score) }),
-                let away = event.scores.first(where: { normalizedFootballTeam($0.name) == normalizedFootballTeam(event.awayTeam) }).flatMap({ Int($0.score) })
+                }), let synced = syncedFootballScore(event: event)
                 else { continue }
                 matched += 1
-                if event.completed { finals += 1 } else { live += 1 }
-                boardScores[game.id] = SyncedFootballScore(homeScore: home, awayScore: away, completed: event.completed)
+                if synced.completed { finals += 1 } else { live += 1 }
+                boardScores[game.id] = synced
             }
             boardScoreStatus = feed.stale == true
                 ? "SCORE FEED STALE · \(finals) FINAL · \(live) LIVE"
@@ -817,22 +1053,27 @@ private struct PicksView: View {
     }
 
     private var isNFL: Bool { league?.leagues.sportId.lowercased() == "nfl" }
+    private var isFieldhouse: Bool { ["cbb", "ncaam", "ncaaw"].contains(league?.leagues.sportId.lowercased() ?? "") }
 
     private var regularSeasonWeaponConfirmationTitle: String {
-        isNFL ? "AUTHORIZE JDAM SUPPORT?" : "GO NUCLEAR?"
+        if isNFL { return "AUTHORIZE JDAM SUPPORT?" }
+        if isFieldhouse { return "AUTHORIZE HELLFIRE SUPPORT?" }
+        return "GO NUCLEAR?"
     }
 
     private var regularSeasonWeaponAuthorizationLabel: String {
-        isNFL ? "AUTHORIZE JDAM" : "AUTHORIZE ☢"
+        if isNFL { return "AUTHORIZE JDAM" }
+        if isFieldhouse { return "AUTHORIZE HELLFIRE" }
+        return "AUTHORIZE ☢"
     }
 
     private var regularSeasonWeaponConfirmationMessage: String {
-        let weapon = isNFL ? "JDAM" : "The targeting computer"
-        return "\(weapon) takes the full regular-season card using the posted favorites and a legal confidence ladder. It adds a 50% bonus to points earned, never subtracts points, and immediately spends one of two season uses. No edits. No rerolls."
+        let weapon = isNFL ? "JDAM" : (isFieldhouse ? "Hellfire" : "The targeting computer")
+        return "\(weapon) replaces this week’s reopened card using the posted favorites and a legal confidence ladder. Every point the card earns—including its prop—scores double. Misses lose nothing, and one of two season uses is spent immediately. This cannot be undone. No edits. No rerolls."
     }
 
     private func authorizeRegularSeasonWeapon(card: WeekCard) async {
-        guard tacticalNukesUsed < 2, pick == nil, let token = auth.token, let league,
+        guard tacticalNukesUsed < 2, pick?.isChaos != true, let token = auth.token, let league,
               let user = auth.user,
               card.weekNumber <= league.leagues.regularSeasonWeeks,
               let prop = card.propOptionA,
@@ -857,13 +1098,59 @@ private struct PicksView: View {
             hydrateDraft(from: pick)
             tacticalNukesUsed = min(2, tacticalNukesUsed + 1)
             saveNotice = isNFL
-                ? "JDAM card sealed. Earned points receive 50% support."
-                : "Nuclear card sealed. Earned points receive 50% support."
+                ? "JDAM card sealed. Every earned point scores double."
+                : (isFieldhouse
+                    ? "Hellfire card sealed. Every earned point scores double."
+                    : "Nuclear card sealed. Every earned point scores double.")
             editingSubmittedCard = false
             strikePresentation = WeaponStrikeCatalog.presentation(for: league.leagues.sportId)
         } catch { saveErrorMessage = error.localizedDescription }
         saving = false
     }
+}
+
+enum BoardRefreshPresentation: Equatable {
+    case initialLoading
+    case blockingError
+    case empty
+    case content
+}
+
+enum BoardGameStage: Int, Comparable {
+    case final
+    case live
+    case waiting
+
+    static func < (lhs: BoardGameStage, rhs: BoardGameStage) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+func boardGameStage(score: SyncedFootballScore?) -> BoardGameStage {
+    if score?.completed == true { return .final }
+    if score != nil { return .live }
+    return .waiting
+}
+
+func footballCoverWinnerSide(game: CardGame, score: SyncedFootballScore?) -> String? {
+    guard let score, score.completed, score.scoreAvailable else { return nil }
+    let favorite = game.favorite.lowercased() == "away" ? "away" : "home"
+    let margin = favorite == "away"
+        ? Double(score.awayScore - score.homeScore)
+        : Double(score.homeScore - score.awayScore)
+    let line = abs(game.spread)
+    guard abs(margin - line) >= 0.000_1 else { return nil }
+    if margin > line { return favorite }
+    return favorite == "home" ? "away" : "home"
+}
+
+func boardRefreshPresentation(lockedCardCount: Int, loading: Bool, errorMessage: String?) -> BoardRefreshPresentation {
+    // Once cards are on screen, a live refresh must never replace the board.
+    // Collapsing the ScrollView content destroys the reader's scroll position.
+    if lockedCardCount > 0 { return .content }
+    if loading { return .initialLoading }
+    if errorMessage != nil { return .blockingError }
+    return .empty
 }
 
 struct WeekBoardView: View {
@@ -879,11 +1166,31 @@ struct WeekBoardView: View {
     private var identity: SportIdentity { SportIdentity(sportId) }
 
     private var scored: Bool { picks.contains { $0.totalPoints != nil } }
-    private var visibleGames: [CardGame] {
-        card.cardGames.filter { boardGameIsDeclassified(startTime: $0.startTime, at: clock, weekScored: scored) }
+    private var orderedGames: [CardGame] {
+        card.cardGames.sorted { lhs, rhs in
+            let lhsStage = boardGameStage(score: scores[lhs.id])
+            let rhsStage = boardGameStage(score: scores[rhs.id])
+            if lhsStage != rhsStage { return lhsStage < rhsStage }
+            let lhsStart = footballKickoffDate(lhs.startTime) ?? .distantFuture
+            let rhsStart = footballKickoffDate(rhs.startTime) ?? .distantFuture
+            if lhsStart != rhsStart { return lhsStart < rhsStart }
+            return lhs.sortOrder < rhs.sortOrder
+        }
+    }
+    private var finalGames: [CardGame] {
+        orderedGames.filter { boardGameStage(score: scores[$0.id]) == .final }
+    }
+    private var liveGames: [CardGame] {
+        orderedGames.filter { boardGameStage(score: scores[$0.id]) == .live }
+    }
+    private var waitingGames: [CardGame] {
+        orderedGames.filter { boardGameStage(score: scores[$0.id]) == .waiting }
     }
     private var nextKickoff: Date? {
         card.cardGames.compactMap { footballKickoffDate($0.startTime) }.filter { $0 > clock }.min()
+    }
+    private var refreshPresentation: BoardRefreshPresentation {
+        boardRefreshPresentation(lockedCardCount: max(picks.count, card.cardGames.count), loading: loading, errorMessage: errorMessage)
     }
 
     var body: some View {
@@ -896,7 +1203,7 @@ struct WeekBoardView: View {
                             .font(.caption2.weight(.black)).tracking(2.1).foregroundStyle(identity.secondaryAccent)
                         Text(identity.boardTitle)
                             .font(.system(size: 43, weight: .black)).fontWidth(.compressed)
-                        Text(identity.boardDetail)
+                        Text("Games only. Finals, live action, and every scheduled kickoff in one clean board.")
                             .font(.caption.weight(.black)).tracking(1.1).foregroundStyle(identity.isNFL ? .red : .orange)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -904,44 +1211,63 @@ struct WeekBoardView: View {
                     .background(.black.opacity(0.72), in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 24, bottomTrailingRadius: 4, topTrailingRadius: 24))
                     .overlay(UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 24, bottomTrailingRadius: 4, topTrailingRadius: 24).stroke(identity.secondaryAccent.opacity(0.75), lineWidth: 1.5))
 
-                    if loading {
+                    if refreshPresentation == .initialLoading {
                         HStack { Spacer(); ProgressView("Decrypting the cards…").tint(identity.isNFL ? .cyan : .green); Spacer() }.padding(.vertical, 50)
-                    } else if let errorMessage {
+                    } else if refreshPresentation == .blockingError, let errorMessage {
                         VStack(spacing: 12) {
                             Text("BOARD TEMPORARILY JAMMED").font(.headline.weight(.black)).foregroundStyle(identity.isNFL ? .red : .orange)
                             Text(errorMessage).font(.footnote).foregroundStyle(.white.opacity(0.65)).multilineTextAlignment(.center)
                             Button("TRY THE RADIO AGAIN", action: retry).buttonStyle(.borderedProminent).tint(identity.isNFL ? .blue : .green)
                         }.frame(maxWidth: .infinity).padding(24).background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 18))
-                    } else if picks.isEmpty {
+                    } else if refreshPresentation == .empty {
                         Text("NO LOCKED CARDS RECOVERED. EVERYONE HAS SOME EXPLAINING TO DO.")
                             .font(.headline.weight(.black)).foregroundStyle(identity.isNFL ? .red : .orange).padding(24)
                     } else {
+                        if loading {
+                            Label("REFRESHING SCORES · BOARD POSITION HELD", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 9, weight: .black)).tracking(1.1)
+                                .foregroundStyle(identity.isNFL ? .cyan : .green)
+                        } else if errorMessage != nil {
+                            Label("LIVE REFRESH DELAYED · LAST BOARD HELD", systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9, weight: .black)).tracking(1.1)
+                                .foregroundStyle(.orange)
+                        }
                         HStack {
-                            BoardMetric(value: "\(picks.count)", label: "CARDS EXPOSED", color: identity.isNFL ? .cyan : .green)
-                            BoardMetric(value: "\(visibleGames.count)/\(card.cardGames.count)", label: "DECLASSIFIED", color: identity.isNFL ? .red : .orange)
-                            BoardMetric(value: "\(picks.filter { $0.totalPoints != nil }.count)", label: "SCORED", color: identity.isNFL ? .blue : .yellow)
+                            BoardMetric(value: "\(finalGames.count)", label: "FINAL", color: .green)
+                            BoardMetric(value: "\(liveGames.count)", label: "LIVE", color: identity.isNFL ? .cyan : .orange)
+                            BoardMetric(value: "\(waitingGames.count)", label: "WAITING", color: .white)
                         }
 
-                        if identity.isNFL { NflBroadcastSectionLabel(title: "CONSENSUS BOARD", detail: "WHO TOOK WHAT · CONFIDENCE ATTACHED") }
-                        else { HomeSectionLabel(title: "CONSENSUS MAP", detail: "WHO TOOK WHAT · CONFIDENCE ATTACHED") }
+                        if identity.isNFL { NflBroadcastSectionLabel(title: "GAME BOARD", detail: "FINAL · LIVE · WAITING") }
+                        else { HomeSectionLabel(title: "GAME BOARD", detail: "FINAL · LIVE · WAITING") }
                         Label(scoreStatus ?? "SYNCING LIVE SCORES", systemImage: "dot.radiowaves.left.and.right")
                             .font(.system(size: 9, weight: .black)).tracking(1.1)
                             .foregroundStyle(identity.isNFL ? .cyan : .green)
-                        ForEach(visibleGames) { game in
-                            BoardGamePanel(game: game, picks: picks, score: scores[game.id], sportId: sportId)
+                        if !finalGames.isEmpty {
+                            boardSectionLabel("FINAL", count: finalGames.count, color: .green)
+                            ForEach(finalGames) { game in
+                                BoardGamePanel(game: game, picks: picks, score: scores[game.id], sportId: sportId)
+                            }
+                        }
+                        if !liveGames.isEmpty {
+                            boardSectionLabel("LIVE NOW", count: liveGames.count, color: identity.isNFL ? .cyan : .orange)
+                            ForEach(liveGames) { game in
+                                BoardGamePanel(game: game, picks: picks, score: scores[game.id], sportId: sportId)
+                            }
+                        }
+                        if !waitingGames.isEmpty {
+                            boardSectionLabel("WAITING TO PLAY", count: waitingGames.count, color: .white.opacity(0.72))
+                            ForEach(waitingGames) { game in
+                                BoardGamePanel(game: game, picks: picks, score: nil, sportId: sportId)
+                            }
                         }
                         if let nextKickoff, !scored {
-                            Label("NEXT PICKS DECLASSIFY AT \(nextKickoff.formatted(date: .omitted, time: .shortened))", systemImage: "lock.fill")
+                            Label("NEXT KICKOFF · \(nextKickoff.formatted(date: .omitted, time: .shortened))", systemImage: "clock.fill")
                                 .font(.caption.weight(.black)).tracking(0.7).foregroundStyle(identity.isNFL ? .red : .orange)
                                 .frame(maxWidth: .infinity).padding(14)
                                 .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 12))
                         }
 
-                        if identity.isNFL { NflBroadcastSectionLabel(title: "PLAYER TAPE", detail: "EVERY LOCKED CARD · NO HIDING") }
-                        else { HomeSectionLabel(title: "PERSONNEL FILES", detail: "EVERY LOCKED CARD · NO HIDING") }
-                        ForEach(Array(picks.enumerated()), id: \.element.id) { index, player in
-                            BoardPlayerDossier(index: index + 1, player: player, card: card, sportId: sportId)
-                        }
                     }
                 }
                 .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 38)
@@ -954,6 +1280,17 @@ struct WeekBoardView: View {
                 clock = Date()
             }
         }
+    }
+
+    private func boardSectionLabel(_ title: String, count: Int, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 7, height: 7).shadow(color: color.opacity(0.75), radius: 5)
+            Text(title).font(.caption.weight(.black)).tracking(1.4).foregroundStyle(color)
+            Spacer()
+            Text("\(count) GAME\(count == 1 ? "" : "S")")
+                .font(.system(size: 8, weight: .black)).tracking(0.8).foregroundStyle(.white.opacity(0.42))
+        }
+        .padding(.top, 4)
     }
 }
 
@@ -975,6 +1312,13 @@ private struct BoardGamePanel: View {
     let score: SyncedFootballScore?
     let sportId: String
     private var identity: SportIdentity { SportIdentity(sportId) }
+    private var stage: BoardGameStage { boardGameStage(score: score) }
+    private var coverWinner: String? { footballCoverWinnerSide(game: game, score: score) }
+    private var accent: Color { identity.isNFL ? .cyan : .green }
+    private var bestBetAccent: Color { identity.isNFL ? .red : .yellow }
+    private var favoriteTeam: String { game.favorite.lowercased() == "away" ? game.awayTeam : game.homeTeam }
+    private var lineLabel: String { favoriteSpreadLabel(favorite: favoriteTeam, spread: game.spread) }
+
     private func selections(for team: String, sideKey: String) -> [(String, PickedGame, Bool)] {
         picks.compactMap { player in
             guard let choice = player.pickGames.first(where: { $0.cardGameId == game.id }),
@@ -982,10 +1326,12 @@ private struct BoardGamePanel: View {
             return (player.displayName, choice, isFavorite(team, for: player))
         }
     }
+
     private func isFavorite(_ team: String, for player: BoardPick) -> Bool {
         guard let favorite = FootballTeamCatalog.team(forTeamId: player.favoriteTeamId, sportId: sportId) else { return false }
         return FootballTeamCatalog.matches(team, favorite: favorite)
     }
+
     var body: some View {
         let away = selections(for: game.awayTeam, sideKey: "away")
         let home = selections(for: game.homeTeam, sideKey: "home")
@@ -993,112 +1339,102 @@ private struct BoardGamePanel: View {
             HStack {
                 Text("GAME \(game.sortOrder + 1)").font(.caption2.weight(.black)).tracking(1.5).foregroundStyle(identity.isNFL ? .cyan : .green)
                 Spacer()
-                Text(score?.completed == true ? "FINAL" : (score == nil ? "WAITING" : "LIVE"))
-                    .font(.system(size: 8, weight: .black)).tracking(1).foregroundStyle(score?.completed == true ? (identity.isNFL ? .cyan : .green) : .yellow)
+                Label(statusLabel, systemImage: statusIcon)
+                    .font(.system(size: 8, weight: .black)).tracking(1).foregroundStyle(statusColor)
             }.padding(12).background(.white.opacity(0.055))
-            HStack(spacing: 1) {
-                boardScoreTeam(game.awayTeam, value: score?.awayScore, leading: true)
-                Rectangle().fill((identity.isNFL ? Color.cyan : Color.green).opacity(0.28)).frame(width: 1)
-                boardScoreTeam(game.homeTeam, value: score?.homeScore, leading: false)
-            }.background(.white.opacity(0.025))
+            HStack(spacing: 6) {
+                Label(footballKickoffLabel(game.startTime) ?? "KICKOFF TO BE ANNOUNCED", systemImage: "clock.fill")
+                Spacer(minLength: 6)
+                Text(lineLabel.uppercased())
+            }
+            .font(.system(size: 8, weight: .black)).tracking(0.45)
+            .foregroundStyle(.white.opacity(0.52))
+            .padding(.horizontal, 12).padding(.vertical, 9)
             HStack(alignment: .top, spacing: 1) {
-                BoardTeamColumn(team: game.awayTeam, selections: away, leading: true, accent: identity.isNFL ? .cyan : .green, bestBetAccent: identity.isNFL ? .red : .yellow)
-                Rectangle().fill((identity.isNFL ? Color.cyan : Color.green).opacity(0.28)).frame(width: 1)
-                BoardTeamColumn(team: game.homeTeam, selections: home, leading: false, accent: identity.isNFL ? .cyan : .green, bestBetAccent: identity.isNFL ? .red : .yellow)
+                teamSide(game.awayTeam, score: score?.scoreAvailable == true ? score?.awayScore : nil, selections: away, side: "away", leading: true)
+                Rectangle().fill(accent.opacity(0.28)).frame(width: 1)
+                teamSide(game.homeTeam, score: score?.scoreAvailable == true ? score?.homeScore : nil, selections: home, side: "home", leading: false)
             }
         }
         .background(.black.opacity(0.83), in: RoundedRectangle(cornerRadius: identity.isNFL ? 6 : 14))
-        .overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 6 : 14).stroke((identity.isNFL ? Color.cyan : Color.green).opacity(0.42)))
+        .overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 6 : 14).stroke(stage == .live ? statusColor.opacity(0.85) : accent.opacity(0.34), lineWidth: stage == .live ? 2 : 1))
+        .shadow(color: stage == .live ? statusColor.opacity(0.30) : .clear, radius: 10)
         .clipShape(RoundedRectangle(cornerRadius: identity.isNFL ? 6 : 14))
     }
 
-    private func boardScoreTeam(_ team: String, value: Int?, leading: Bool) -> some View {
-        HStack {
-            if !leading { Text(value.map(String.init) ?? "—").font(.title2.weight(.black)).monospacedDigit() }
-            Text(team.uppercased()).font(.system(size: 9, weight: .black)).lineLimit(1).minimumScaleFactor(0.6)
-            if leading { Text(value.map(String.init) ?? "—").font(.title2.weight(.black)).monospacedDigit() }
-        }
-        .frame(maxWidth: .infinity, alignment: leading ? .leading : .trailing)
-        .padding(.horizontal, 12).padding(.vertical, 9)
-    }
-}
-
-private struct BoardTeamColumn: View {
-    let team: String
-    let selections: [(String, PickedGame, Bool)]
-    let leading: Bool
-    let accent: Color
-    let bestBetAccent: Color
-    var body: some View {
-        VStack(alignment: leading ? .leading : .trailing, spacing: 8) {
-            Text(team.uppercased()).font(.caption.weight(.black)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+    private func teamSide(
+        _ team: String,
+        score: Int?,
+        selections: [(String, PickedGame, Bool)],
+        side: String,
+        leading: Bool
+    ) -> some View {
+        let won = coverWinner == side
+        return VStack(alignment: leading ? .leading : .trailing, spacing: 8) {
+            Text(team.uppercased())
+                .font(.system(size: 11, weight: .black)).lineLimit(2).minimumScaleFactor(0.62)
+                .multilineTextAlignment(leading ? .leading : .trailing)
+            Text(score.map(String.init) ?? "—")
+                .font(.system(size: 30, weight: .black)).monospacedDigit()
+            if won {
+                Label("COVERED", systemImage: "checkmark.seal.fill")
+                    .font(.system(size: 8, weight: .black)).tracking(0.7).foregroundStyle(.green)
+            } else if stage == .final {
+                Text("FINAL").font(.system(size: 8, weight: .black)).tracking(0.7).foregroundStyle(.white.opacity(0.32))
+            }
+            Divider().overlay(.white.opacity(0.10))
             ForEach(Array(selections.enumerated()), id: \.offset) { _, item in
                 HStack(spacing: 5) {
                     if !leading { Spacer(minLength: 0) }
-                    if item.1.isBestBet { Text("BB").font(.system(size: 7, weight: .black)).foregroundStyle(.white).padding(.horizontal, 4).padding(.vertical, 2).background(bestBetAccent, in: Capsule()) }
-                    if item.2 { Image(systemName: "heart.fill").font(.system(size: 8, weight: .black)).foregroundStyle(.red).accessibilityLabel("Favorite team") }
-                    Text(item.0).font(.system(size: 10, weight: .bold)).lineLimit(1)
-                    Text("\(item.1.confidence)").font(.system(size: 10, weight: .black)).foregroundStyle(accent)
+                    if item.1.isBestBet {
+                        Text("BB").font(.system(size: 7, weight: .black)).foregroundStyle(.black)
+                            .padding(.horizontal, 5).padding(.vertical, 2).background(bestBetAccent, in: Capsule())
+                    }
+                    if item.2 {
+                        Image(systemName: "heart.fill").font(.system(size: 8, weight: .black)).foregroundStyle(.red)
+                            .accessibilityLabel("Favorite team")
+                    }
+                    Text(item.0).font(.system(size: 10, weight: .bold)).lineLimit(1).minimumScaleFactor(0.65)
+                    Text("\(item.1.confidence)").font(.system(size: 10, weight: .black)).foregroundStyle(won ? .green : accent)
                     if leading { Spacer(minLength: 0) }
                 }
             }
-            if selections.isEmpty { Text("NO TAKERS").font(.system(size: 9, weight: .black)).foregroundStyle(.white.opacity(0.28)) }
-        }.frame(maxWidth: .infinity, alignment: leading ? .leading : .trailing).padding(12)
-    }
-}
-
-private struct BoardPlayerDossier: View {
-    let index: Int
-    let player: BoardPick
-    let card: WeekCard
-    let sportId: String
-    private var identity: SportIdentity { SportIdentity(sportId) }
-    private var favoriteTeam: FootballTeam? { FootballTeamCatalog.team(forTeamId: player.favoriteTeamId, sportId: sportId) }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Text(String(format: "%02d", index)).font(.title3.weight(.black)).foregroundStyle((identity.isNFL ? Color.cyan : Color.green).opacity(0.6))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(player.displayName.uppercased()).font(.headline.weight(.black))
-                    if let favoriteTeam {
-                        Label("LOYALTY · \(favoriteTeam.name.uppercased())", systemImage: "heart.fill")
-                            .font(.system(size: 8, weight: .black)).tracking(0.8).foregroundStyle(.red)
-                    }
-                    Text(player.totalPoints.map { "\($0) POINTS · OFFICIAL" } ?? "RESULTS PENDING")
-                        .font(.caption2.weight(.black)).tracking(1).foregroundStyle(player.totalPoints == nil ? (identity.isNFL ? .red : .orange) : (identity.isNFL ? .cyan : .yellow))
-                }
-                Spacer()
-                if let prop = player.propChoice { Text("PROP\n\(prop)").font(.system(size: 8, weight: .black)).multilineTextAlignment(.trailing).foregroundStyle(.white.opacity(0.55)) }
-            }
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 7) {
-                ForEach(player.pickGames, id: \.cardGameId) { choice in
-                    let game = card.cardGames.first { $0.id == choice.cardGameId }
-                    let team = choice.side.lowercased() == "away" ? game?.awayTeam : choice.side.lowercased() == "home" ? game?.homeTeam : choice.side
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text((team ?? choice.side).uppercased()).font(.system(size: 9, weight: .black)).lineLimit(1)
-                        HStack {
-                            Text("CONF \(choice.confidence)").font(.system(size: 8, weight: .bold)).foregroundStyle(identity.isNFL ? .cyan : .green)
-                            Spacer()
-                            if choice.isBestBet { Text("BEST BET").font(.system(size: 7, weight: .black)).foregroundStyle(identity.isNFL ? .red : .yellow) }
-                        }
-                        if let favoriteTeam, let team {
-                            if FootballTeamCatalog.matches(team, favorite: favoriteTeam) {
-                                Text("HOMER PICK").font(.system(size: 7, weight: .black)).foregroundStyle(.red)
-                            } else if gameInvolvesFavorite(choice, favoriteTeam: favoriteTeam) {
-                                Text("BETRAYAL").font(.system(size: 7, weight: .black)).foregroundStyle(identity.isNFL ? .cyan : .orange)
-                            }
-                        }
-                    }.padding(9).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
-                }
+            if selections.isEmpty {
+                Text(stage == .waiting ? "PICKS CLASSIFIED UNTIL KICKOFF" : "NO TAKERS")
+                    .font(.system(size: 8, weight: .black)).tracking(0.35)
+                    .foregroundStyle(.white.opacity(0.36))
+                    .multilineTextAlignment(leading ? .leading : .trailing)
             }
         }
-        .padding(15).background(.black.opacity(0.86), in: UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 18, bottomTrailingRadius: 3, topTrailingRadius: 18))
-        .overlay(UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 18, bottomTrailingRadius: 3, topTrailingRadius: 18).stroke((identity.isNFL ? Color.blue : Color.orange).opacity(0.35)))
+        .frame(maxWidth: .infinity, minHeight: 116, alignment: leading ? .leading : .trailing)
+        .padding(12)
+        .background(won ? Color.green.opacity(0.16) : Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(won ? Color.green.opacity(0.95) : Color.white.opacity(0.08), lineWidth: won ? 2 : 1))
+        .shadow(color: won ? Color.green.opacity(0.65) : .clear, radius: won ? 12 : 0)
     }
 
-    private func gameInvolvesFavorite(_ choice: PickedGame, favoriteTeam: FootballTeam) -> Bool {
-        guard let game = card.cardGames.first(where: { $0.id == choice.cardGameId }) else { return false }
-        return [game.awayTeam, game.homeTeam].contains { FootballTeamCatalog.matches($0, favorite: favoriteTeam) }
+    private var statusLabel: String {
+        switch stage {
+        case .final: return "FINAL"
+        case .live: return score?.scoreAvailable == true ? "LIVE" : "LIVE · SCORE SYNCING"
+        case .waiting: return "WAITING"
+        }
+    }
+
+    private var statusIcon: String {
+        switch stage {
+        case .final: return "checkmark.circle.fill"
+        case .live: return "dot.radiowaves.left.and.right"
+        case .waiting: return "clock.fill"
+        }
+    }
+
+    private var statusColor: Color {
+        switch stage {
+        case .final: return .green
+        case .live: return identity.isNFL ? .cyan : .orange
+        case .waiting: return .white.opacity(0.58)
+        }
     }
 }
 
@@ -1117,6 +1453,38 @@ private struct BoardSituationRoomBackdrop: View {
     }
 }
 
+struct PreseasonBuildLockCard: View {
+    let sportId: String
+    let week: Int
+    var compact = false
+    private var identity: SportIdentity { SportIdentity(sportId) }
+    private var accent: Color { identity.isNFL ? .cyan : (identity.isFieldhouse ? identity.accent : .green) }
+
+    var body: some View {
+        HStack(spacing: 13) {
+            Image(systemName: "lock.fill")
+                .font(compact ? .title3.weight(.black) : .title2.weight(.black))
+                .foregroundStyle(.red)
+                .frame(width: compact ? 38 : 46, height: compact ? 38 : 46)
+                .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: identity.isNFL ? 5 : 12))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("WEEK \(week) · ODDS DESK LOCKED")
+                    .font(.caption.weight(.black)).tracking(0.8).foregroundStyle(.red)
+                Text(SeasonCardBuildGate.lockedMessage(sportId: sportId, week: week))
+                    .font(compact ? .caption.weight(.bold) : .subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Text("LOCKED").font(.system(size: 8, weight: .black)).tracking(0.7).foregroundStyle(accent)
+        }
+        .padding(compact ? 13 : 16)
+        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16))
+        .overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16).stroke(.red.opacity(0.48)))
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct MissingWeekCardView: View {
     let league: LeagueMembership?
     let memberships: [LeagueMembership]
@@ -1124,6 +1492,10 @@ private struct MissingWeekCardView: View {
     let retry: () -> Void
     private var isNFL: Bool { league?.leagues.sportId.lowercased() == "nfl" }
     private var accent: Color { isNFL ? .cyan : .yellow }
+    private var seasonBuildIsOpen: Bool {
+        guard let league else { return false }
+        return SeasonCardBuildGate.allowsBuild(sportId: league.leagues.sportId, week: league.leagues.currentWeek)
+    }
 
     var body: some View {
         ZStack {
@@ -1146,7 +1518,7 @@ private struct MissingWeekCardView: View {
                          : "Command has not published this week’s card yet. Your Picks tab will populate automatically when the slate goes live.")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(.white.opacity(0.68))
                         .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    if isCommissioner, let league {
+                    if isCommissioner, let league, seasonBuildIsOpen {
                         NavigationLink {
                             CommissionerCardBuilderView(membership: league)
                         } label: {
@@ -1155,6 +1527,8 @@ private struct MissingWeekCardView: View {
                                 .frame(maxWidth: .infinity).padding(.vertical, 8)
                         }
                         .buttonStyle(.borderedProminent).tint(isNFL ? .blue : .yellow).foregroundStyle(isNFL ? .white : .black)
+                    } else if isCommissioner, let league {
+                        PreseasonBuildLockCard(sportId: league.leagues.sportId, week: league.leagues.currentWeek, compact: true)
                     }
                     if memberships.count > 1 {
                         NavigationLink {
@@ -1164,7 +1538,10 @@ private struct MissingWeekCardView: View {
                                 .font(.caption.weight(.black)).tracking(0.7)
                                 .frame(maxWidth: .infinity).padding(.vertical, 8)
                         }
-                        .buttonStyle(.bordered).tint(isNFL ? .cyan : .yellow)
+                        .buttonStyle(.borderedProminent)
+                        .tint(LeagueSwitchSignal.accent)
+                        .foregroundStyle(.white)
+                        .shadow(color: LeagueSwitchSignal.glow, radius: 12)
                     }
                     VStack(spacing: 7) {
                         Text("COMMISH IS DRUNK AGAIN.")
@@ -1203,14 +1580,15 @@ private struct RegularSeasonWeaponPanel: View {
     let authorize: () -> Void
 
     private var isNFL: Bool { sportId.lowercased() == "nfl" }
-    private var accent: Color { isNFL ? .cyan : .red }
-    private var title: String { isNFL ? "JDAM CATCH-UP PACKAGE" : "TACTICAL NUCLEAR BUTTON" }
-    private var action: String { isNFL ? "CALL JDAM" : "GO NUCLEAR" }
+    private var isFieldhouse: Bool { ["cbb", "ncaam", "ncaaw"].contains(sportId.lowercased()) }
+    private var accent: Color { isNFL ? .cyan : (isFieldhouse ? .orange : .red) }
+    private var title: String { isNFL ? "JDAM CATCH-UP PACKAGE" : (isFieldhouse ? "HELLFIRE CATCH-UP PACKAGE" : "TACTICAL NUCLEAR BUTTON") }
+    private var action: String { isNFL ? "CALL JDAM" : (isFieldhouse ? "CALL HELLFIRE" : "GO NUCLEAR") }
 
     var body: some View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
-                Image(systemName: isNFL ? "scope" : "aqi.medium")
+                Image(systemName: isNFL ? "scope" : (isFieldhouse ? "flame.fill" : "aqi.medium"))
                     .font(.system(size: 32, weight: .black)).foregroundStyle(armed ? .green : accent)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("REGULAR SEASON CATCH-UP WEAPON").font(.system(size: 8, weight: .black)).tracking(1.3).foregroundStyle(accent.opacity(0.9))
@@ -1220,7 +1598,7 @@ private struct RegularSeasonWeaponPanel: View {
                 Text("\(remaining)/2").font(.title3.weight(.black)).monospacedDigit().foregroundStyle(armed ? .green : accent)
             }
             if armed {
-                Label("AI CARD SEALED · EARNED POINTS +50%", systemImage: "checkmark.seal.fill")
+                Label("AI CARD SEALED · EARNED POINTS 2×", systemImage: "checkmark.seal.fill")
                     .font(.caption.weight(.black)).foregroundStyle(.green)
             } else {
                 Button(action: authorize) {
@@ -1228,7 +1606,7 @@ private struct RegularSeasonWeaponPanel: View {
                         .font(.caption.weight(.black)).frame(maxWidth: .infinity).padding(.vertical, 7)
                 }.buttonStyle(.borderedProminent).tint(accent).disabled(remaining == 0)
             }
-            Text("The computer takes the posted favorites. Correct picks keep their normal points and add a 50% catch-up bonus. Misses never cost points.")
+            Text("The computer takes the posted favorites. Every point the card earns—including the prop—scores double. Misses never cost points.")
                 .font(.system(size: 9, weight: .bold)).foregroundStyle(.white.opacity(0.56)).multilineTextAlignment(.center)
         }
         .padding(16)
@@ -1284,7 +1662,7 @@ private struct LockedPickSummaryView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(isNFL ? "JDAM SUPPORT LOCKED" : "NUCLEAR CARD LOCKED")
                                     .font(.caption.weight(.black)).tracking(1)
-                                Text("POSTED FAVORITES · EARNED POINTS +50% · SEALED")
+                                Text("POSTED FAVORITES · EARNED POINTS 2× · SEALED")
                                     .font(.system(size: 8, weight: .black)).foregroundStyle(.white.opacity(0.52))
                             }
                             Spacer()
@@ -1310,6 +1688,12 @@ private struct LockedPickSummaryView: View {
                                         if selection.isBestBet { Image(systemName: "star.fill").foregroundStyle(isNFL ? .red : .yellow).accessibilityLabel("Best Bet") }
                                     }
                                     Text("\(game.awayTeam) at \(game.homeTeam)").font(.caption).foregroundStyle(.white.opacity(0.42)).lineLimit(1)
+                                    if let kickoff = footballKickoffLabel(game.startTime) {
+                                        Label("KICKOFF · \(kickoff)", systemImage: "clock.fill")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(accent.opacity(0.88))
+                                            .accessibilityIdentifier("submitted-pick-kickoff-\(game.id.uuidString)")
+                                    }
                                 }
                                 Spacer()
                                 Image(systemName: "checkmark").font(.caption.weight(.black)).foregroundStyle(accent)
@@ -1421,8 +1805,11 @@ private struct EditableGamePickRow: View {
             }
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(team(game.awayTeam, rank: game.awayRank)).font(.headline.weight(.black))
-                    Text("AT  \(team(game.homeTeam, rank: game.homeRank))").font(.subheadline.weight(.bold)).foregroundStyle(.secondary)
+                    rankedTeamLabel(game.awayTeam, rank: game.awayRank, font: .headline.weight(.black))
+                    HStack(spacing: 5) {
+                        Text("AT").font(.subheadline.weight(.bold)).foregroundStyle(.secondary)
+                        rankedTeamLabel(game.homeTeam, rank: game.homeRank, font: .subheadline.weight(.bold))
+                    }
                 }
                 Spacer()
                 Text(line).font(.caption.weight(.black).monospacedDigit()).foregroundStyle(accent)
@@ -1432,25 +1819,21 @@ private struct EditableGamePickRow: View {
                 sideButton(game.awayTeam, side: "away")
                 sideButton(game.homeTeam, side: "home")
             }
-            HStack {
+            Label(rowNextStep, systemImage: draft.side == nil ? "1.circle.fill" : (draft.confidence == nil ? "2.circle.fill" : "checkmark.circle.fill"))
+                .font(.caption2.weight(.black))
+                .foregroundStyle(draft.side == nil || draft.confidence == nil ? wagerAccent : accent)
+            VStack(alignment: .leading, spacing: 8) {
                 Text("CONFIDENCE").font(.caption2.weight(.black)).tracking(1.3).foregroundStyle(.secondary)
-                Spacer()
-                ForEach(confidenceOptions, id: \.self) { confidence in
-                    Button("\(confidence)") {
-                        onConfidence(draft.confidence == confidence ? nil : confidence)
-                    }
-                        .buttonStyle(.borderedProminent)
-                        .tint(draft.confidence == confidence ? selection : .secondary)
-                        .disabled(usedConfidences.contains(confidence))
-                        .accessibilityLabel(draft.confidence == confidence ? "Clear confidence \(confidence)" : "Set confidence \(confidence)")
-                }
+                ConfidencePicker(current: draft.confidence, used: usedConfidences,
+                                 maximum: confidenceOptions.count, enabled: draft.side != nil,
+                                 onChange: onConfidence)
             }
             Button { onBestBet() } label: {
-                Label(isBestBet ? "BEST BET ARMED" : "ARM AS BEST BET", systemImage: isBestBet ? "star.fill" : "star")
-                    .font(.caption.weight(.black)).frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
+                BestBetActionLabel(isSelected: isBestBet, accent: wagerAccent)
             }
-            .buttonStyle(.bordered).tint(isBestBet ? wagerAccent : .secondary)
+            .buttonStyle(.plain)
+            .disabled(draft.side == nil || draft.confidence == nil)
+            .opacity(draft.side == nil || draft.confidence == nil ? 0.38 : 1)
         }
         .padding(17)
         .background(.black.opacity(0.75), in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: cornerRadius, bottomTrailingRadius: 4, topTrailingRadius: cornerRadius))
@@ -1472,16 +1855,107 @@ private struct EditableGamePickRow: View {
         let favoriteName = game.favorite == "away" ? game.awayTeam : game.homeTeam
         return favoriteSpreadLabel(favorite: favoriteName, spread: game.spread)
     }
-    private func team(_ name: String, rank: Int?) -> String { rank.map { "#\($0) \(name)" } ?? name }
+    private var rowNextStep: String {
+        if draft.side == nil { return "STEP 1 · PICK A TEAM" }
+        if draft.confidence == nil { return "STEP 2 · ASSIGN CONFIDENCE" }
+        return isBestBet ? "READY · BEST BET = 2× POINTS" : "READY · OPTIONAL BEST BET"
+    }
+    private func rankedTeamLabel(_ name: String, rank: Int?, font: Font) -> some View {
+        Text(rank.map { "#\($0) \(name)" } ?? name)
+            .font(font)
+            .foregroundStyle(RankedTeamTier(rank: rank).color)
+    }
+}
+
+private struct PickFlowCoach: View {
+    let message: String
+    let complete: Bool
+    let isNFL: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: complete ? "checkmark.seal.fill" : "location.fill")
+                .font(.title3.weight(.black))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(complete ? "CARD READY" : "YOUR NEXT STEP")
+                    .font(.caption2.weight(.black)).tracking(1.2)
+                Text(message).font(.footnote.weight(.bold)).foregroundStyle(.white)
+            }
+            Spacer()
+        }
+        .foregroundStyle(complete ? (isNFL ? Color.cyan : Color.green) : Color.yellow)
+        .padding(13).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke((complete ? (isNFL ? Color.cyan : Color.green) : Color.yellow).opacity(0.45)))
+        .animation(.easeInOut(duration: 0.18), value: message)
+    }
+}
+
+struct BestBetActionLabel: View {
+    let isSelected: Bool
+    let accent: Color
+
+    var body: some View {
+        Label("BEST BET = 2× POINTS", systemImage: isSelected ? "star.fill" : "star")
+            .font(.caption.weight(.black))
+            .tracking(0.5)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: 48)
+            .foregroundStyle(isSelected ? .black : accent)
+            .background(isSelected ? accent : accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(accent.opacity(isSelected ? 1 : 0.55), lineWidth: 1.25))
+            .shadow(color: isSelected ? accent.opacity(0.28) : .clear, radius: 7)
+            .contentShape(RoundedRectangle(cornerRadius: 11))
+    }
+}
+
+enum RankedTeamTier: Equatable {
+    case topTen
+    case ranked
+    case unranked
+
+    init(rank: Int?) {
+        guard let rank, (1...25).contains(rank) else {
+            self = .unranked
+            return
+        }
+        self = rank <= 10 ? .topTen : .ranked
+    }
+
+    var color: Color {
+        switch self {
+        case .topTen: .yellow
+        case .ranked: .orange
+        case .unranked: .primary
+        }
+    }
+}
+
+func loginSubmissionIsAllowed(
+    creating: Bool,
+    validEmail: Bool,
+    validPassword: Bool,
+    validDisplayName: Bool,
+    acceptedCommunityTerms: Bool
+) -> Bool {
+    guard acceptedCommunityTerms else { return false }
+    if creating { return validEmail && validPassword && validDisplayName }
+    return validEmail && validPassword
 }
 
 private struct LoginView: View {
     @EnvironmentObject private var auth: AuthStore
     @State private var email = ""
     @State private var password = ""
+    @State private var showingPassword = false
+    @FocusState private var passwordFocus: PasswordFocus?
     @State private var displayName = ""
     @State private var working = false
     @State private var creating = false
+    @State private var acceptedCommunityTerms = false
+
+    private enum PasswordFocus: Hashable {
+        case hidden, visible
+    }
 
     private var cleanEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var cleanDisplayName: String { displayName.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1492,8 +1966,13 @@ private struct LoginView: View {
     private var validPassword: Bool { password.count >= 8 }
     private var validDisplayName: Bool { (2...30).contains(cleanDisplayName.count) }
     private var canSubmit: Bool {
-        if creating { return validEmail && validPassword && validDisplayName }
-        return validEmail && !password.isEmpty
+        loginSubmissionIsAllowed(
+            creating: creating,
+            validEmail: validEmail,
+            validPassword: creating ? validPassword : !password.isEmpty,
+            validDisplayName: validDisplayName,
+            acceptedCommunityTerms: acceptedCommunityTerms
+        )
     }
 
     var body: some View {
@@ -1523,9 +2002,41 @@ private struct LoginView: View {
                 .textContentType(.username)
                 .padding().background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(.green.opacity(0.32)))
-                SecureField("Password", text: $password)
-                .textContentType(creating ? .newPassword : .password)
-                .padding().background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                HStack(spacing: 8) {
+                    Group {
+                        if showingPassword {
+                            TextField("Password", text: $password)
+                                .focused($passwordFocus, equals: .visible)
+                        } else {
+                            SecureField("Password", text: $password)
+                                .focused($passwordFocus, equals: .hidden)
+                        }
+                    }
+                    .textContentType(creating ? .newPassword : .password)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("login.password")
+
+                    Button {
+                        let wasEditing = passwordFocus != nil
+                        showingPassword.toggle()
+                        if wasEditing {
+                            passwordFocus = showingPassword ? .visible : .hidden
+                        }
+                    } label: {
+                        Image(systemName: showingPassword ? "eye.slash" : "eye")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.green)
+                    .accessibilityLabel(showingPassword ? "Hide password" : "Show password")
+                    .accessibilityIdentifier("login.passwordVisibility")
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 4)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(.green.opacity(0.32)))
                 if creating {
                     Text("Password must be at least 8 characters.")
@@ -1539,6 +2050,37 @@ private struct LoginView: View {
                     .disabled(!validEmail || working)
                     .accessibilityHint("Sends a secure password-reset link to the email above")
                 }
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        acceptedCommunityTerms.toggle()
+                    } label: {
+                        HStack(alignment: .top, spacing: 11) {
+                            Image(systemName: acceptedCommunityTerms ? "checkmark.square.fill" : "square")
+                                .font(.title3.weight(.black))
+                                .foregroundStyle(acceptedCommunityTerms ? .green : .white.opacity(0.70))
+                            Text("I agree to the Terms of Use and Privacy Policy.")
+                                .font(.footnote.weight(.bold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(acceptedCommunityTerms ? "Terms accepted" : "Accept Terms of Use and Privacy Policy")
+
+                    Text("War Room has zero tolerance for objectionable content or abusive users. Locker Room content can be reported and abusive players can be blocked.")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.68))
+                    HStack(spacing: 18) {
+                        Link("TERMS OF USE", destination: AppLinks.terms)
+                        Link("PRIVACY POLICY", destination: AppLinks.privacy)
+                    }
+                    .font(.caption2.weight(.black))
+                    .foregroundStyle(.green)
+                }
+                .padding(14)
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(acceptedCommunityTerms ? Color.green.opacity(0.65) : Color.white.opacity(0.20)))
                 if let error = auth.errorMessage { Text(error).font(.footnote).foregroundStyle(.red) }
                 if let notice = auth.noticeMessage { Text(notice).font(.footnote).foregroundStyle(.green) }
                 Button {
@@ -1556,7 +2098,7 @@ private struct LoginView: View {
             .tint(.green)
                 .disabled(working || !canSubmit)
                 Button(creating ? "Already have an account? Sign in" : "New here? Create account") {
-                creating.toggle(); auth.errorMessage = nil; auth.noticeMessage = nil
+                creating.toggle(); showingPassword = false; auth.errorMessage = nil; auth.noticeMessage = nil
                 }
                 .frame(maxWidth: .infinity).foregroundStyle(.green)
                 Text("Same league. Same grudges. Smaller screen.")
@@ -1572,6 +2114,7 @@ private struct LoginView: View {
 struct StandingsView: View {
     @EnvironmentObject private var auth: AuthStore
     let leagueOverride: LeagueMembership?
+    let onBack: (() -> Void)?
     @State private var standings: [Standing] = []
     @State private var errorMessage: String?
     @State private var loading = true
@@ -1579,6 +2122,7 @@ struct StandingsView: View {
     @State private var latestTrophyByUser: [UUID: ProfileTrophy] = [:]
     @State private var careerRankByUser: [UUID: CareerRankProgress] = [:]
     @State private var postseasonScoreByUser: [UUID: CfbPostseasonScore] = [:]
+    @State private var achievementPointsByUser: [UUID: Int] = [:]
     @State private var selectedProfileUserId: UUID?
     @State private var selectedTrophy: ProfileTrophy?
     @State private var sportId = "cfb"
@@ -1586,6 +2130,8 @@ struct StandingsView: View {
     @State private var liveProjectionActive = false
     @State private var liveProjectionStale = false
     @State private var activeMembership: LeagueMembership?
+    @State private var competitiveStatus: CompetitiveLeagueStatus?
+    @State private var cfbTab: CfbPollPreviewTab = .card
     private var identity: SportIdentity { SportIdentity(sportId) }
 
     private var conferences: [String] {
@@ -1596,7 +2142,10 @@ struct StandingsView: View {
         return ["OVERALL", "B10", "BIG 12", "SEC", "ACC"]
     }
 
-    init(leagueOverride: LeagueMembership? = nil) { self.leagueOverride = leagueOverride }
+    init(leagueOverride: LeagueMembership? = nil, onBack: (() -> Void)? = nil) {
+        self.leagueOverride = leagueOverride
+        self.onBack = onBack
+    }
 
     var body: some View {
         NavigationStack {
@@ -1604,6 +2153,14 @@ struct StandingsView: View {
                 if loading { ProgressView("Loading standings…") }
                 else if let errorMessage { ContentUnavailableView("Standings unavailable", systemImage: "exclamationmark.triangle", description: Text(errorMessage)) }
                 else if standings.isEmpty { ContentUnavailableView("No scored standings yet", systemImage: "list.number", description: Text("The live league has no scored weeks.")) }
+                else if sportId == "cfb", cfbTab != .card {
+                    CfbPollsPreviewView(
+                        embeddedTab: cfbTab,
+                        liveContext: auth.token.flatMap { token in
+                            activeMembership.map { CfbPollLiveContext(token: token, leagueID: $0.leagueId, week: $0.leagues.currentWeek) }
+                        }
+                    )
+                }
                 else {
                     ZStack {
                         if identity.isNFL { NflHomeBackdrop(phase: .regularSeason) } else { StandingsHallBackdrop() }
@@ -1616,9 +2173,23 @@ struct StandingsView: View {
                                     Text(identity.standingsDetail).font(.caption2.weight(.black)).tracking(1.7).foregroundStyle(.white.opacity(0.5))
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading).padding(22)
-                                .background(LinearGradient(colors: [.black.opacity(0.80), identity.accent.opacity(0.13)], startPoint: .leading, endPoint: .trailing), in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 25, bottomTrailingRadius: 4, topTrailingRadius: 25))
+                                .background(LinearGradient(colors: [.black.opacity(0.64), identity.accent.opacity(0.11)], startPoint: .leading, endPoint: .trailing), in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 25, bottomTrailingRadius: 4, topTrailingRadius: 25))
                                 .overlay(alignment: .leading) { Rectangle().fill(identity.accent).frame(width: 4).padding(.vertical, 14) }
                                 .overlay(UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 25, bottomTrailingRadius: 4, topTrailingRadius: 25).stroke(identity.accent.opacity(0.48)))
+
+                                ChampionshipHardwareCard(
+                                    trophyId: activeMembership?.leagues.championshipTrophyId,
+                                    sportId: sportId
+                                )
+
+                                if let competitiveStatus, let activeMembership {
+                                    CompetitiveLeagueStatusBanner(
+                                        status: competitiveStatus,
+                                        sportId: sportId,
+                                        seasonIsFrozen: activeMembership.leagues.currentWeek > activeMembership.leagues.regularSeasonWeeks,
+                                        forceDemo: activeMembership.leagues.mode == "foundry"
+                                    )
+                                }
 
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 8) {
@@ -1656,13 +2227,15 @@ struct StandingsView: View {
 
                                 ForEach(Array(displayStandings.enumerated()), id: \.element.id) { index, standing in
                                     StandingRankCard(
-                                        rank: index + 1,
+                                        rank: displayedRank(for: standing)?.position ?? index + 1,
+                                        rankLabel: displayedRank(for: standing)?.label,
                                         standing: standing,
                                         sportId: sportId,
                                         trophy: latestTrophyByUser[standing.userId],
                                         careerRank: careerRankByUser[standing.userId] ?? CareerRanks.resolve(points: 0, seasons: 0, sports: 1),
                                         postseasonScore: postseasonScoreByUser[standing.userId],
                                         projectedPoints: liveProjectionActive ? liveProjectionByUser[standing.userId] : nil,
+                                        rankMovement: rankMovementByUser[standing.userId] ?? 0,
                                         onOpenProfile: { selectedProfileUserId = standing.userId },
                                         onOpenTrophy: { selectedTrophy = latestTrophyByUser[standing.userId] }
                                     )
@@ -1686,9 +2259,23 @@ struct StandingsView: View {
                     }
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if sportId == "cfb", !loading, errorMessage == nil {
+                    cfbStandingsTabRail
+                }
+            }
             .toolbar {
-                Button("Sign Out") { auth.signOut() }
+                if let onBack {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(action: onBack) {
+                            Image(systemName: "chevron.left")
+                                .font(.headline.weight(.black))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Back to Home")
+                    }
+                }
             }
             .navigationDestination(item: $selectedProfileUserId) { userId in
                 if let standing = standings.first(where: { $0.userId == userId }) {
@@ -1709,6 +2296,31 @@ struct StandingsView: View {
         }
     }
 
+    private var cfbStandingsTabRail: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(CfbPollPreviewTab.allCases) { tab in
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { cfbTab = tab }
+                    } label: {
+                        Text(tab == .card ? "ROOM STANDINGS" : tab.rawValue)
+                            .font(.system(size: 9, weight: .black))
+                            .tracking(0.6)
+                            .foregroundStyle(cfbTab == tab ? .black : .white.opacity(0.66))
+                            .padding(.horizontal, 13)
+                            .frame(height: 34)
+                            .background(cfbTab == tab ? Color.yellow : Color.black.opacity(0.72), in: Capsule())
+                            .overlay(Capsule().stroke(.yellow.opacity(cfbTab == tab ? 0 : 0.35)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 15)
+        }
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.94))
+    }
+
     private var filteredStandings: [Standing] {
         guard activeConference != "OVERALL" else { return standings }
         if sportId == "nfl" {
@@ -1717,14 +2329,38 @@ struct StandingsView: View {
         return standings.filter { conferenceLabel(for: $0.division) == activeConference }
     }
 
+    private var displayedTotals: [UUID: Int] {
+        LeagueStandingsRanking.totals(filteredStandings,
+            postseason: postseasonScoreByUser.mapValues(\.postseasonTotal),
+            projections: liveProjectionActive ? liveProjectionByUser : nil)
+    }
+
     private var displayStandings: [Standing] {
-        let rows = filteredStandings
-        guard liveProjectionActive else { return rows }
-        return rows.sorted {
-            let left = liveProjectionByUser[$0.userId] ?? $0.totalPoints
-            let right = liveProjectionByUser[$1.userId] ?? $1.totalPoints
-            return left == right ? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending : left > right
+        LeagueStandingsRanking.ordered(filteredStandings, totals: displayedTotals, achievementPoints: achievementPointsByUser)
+    }
+
+    private func displayedRank(for standing: Standing) -> LeagueStandingsRanking.Rank? {
+        LeagueStandingsRanking.rank(userID: standing.userId, totals: displayedTotals, achievementPoints: achievementPointsByUser)
+    }
+
+    private var rankMovementByUser: [UUID: Int] {
+        let currentRows = displayStandings
+        guard currentRows.contains(where: { !$0.weeklyPoints.isEmpty }) else {
+            return Dictionary(uniqueKeysWithValues: currentRows.map { ($0.userId, 0) })
         }
+        let currentIndex = Dictionary(uniqueKeysWithValues: currentRows.enumerated().map { ($0.element.userId, $0.offset) })
+        let previousRows = currentRows.sorted { left, right in
+            let leftPrevious = left.totalPoints - (left.weeklyPoints.last ?? 0)
+            let rightPrevious = right.totalPoints - (right.weeklyPoints.last ?? 0)
+            if leftPrevious != rightPrevious { return leftPrevious > rightPrevious }
+            return currentIndex[left.userId, default: 0] < currentIndex[right.userId, default: 0]
+        }
+        let previousIndex = Dictionary(uniqueKeysWithValues: previousRows.enumerated().map { ($0.element.userId, $0.offset) })
+        return Dictionary(uniqueKeysWithValues: currentRows.map { standing in
+            let current = currentIndex[standing.userId, default: 0]
+            let previous = previousIndex[standing.userId, default: current]
+            return (standing.userId, previous - current)
+        })
     }
 
     private func conferenceLabel(for division: String?) -> String {
@@ -1759,13 +2395,16 @@ struct StandingsView: View {
             sportId = membership.leagues.sportId.lowercased()
             activeMembership = membership
             activeConference = "OVERALL"
+            cfbTab = .card
             try? await SupabaseAPI.touchLastSeen(token: token, userId: user.id)
             async let loadedStandings = SupabaseAPI.standings(token: token, leagueId: membership.leagueId)
             async let loadedTrophies = SupabaseAPI.leagueTrophies(token: token, leagueId: membership.leagueId)
+            async let loadedCompetitiveStatus = SupabaseAPI.competitiveLeagueStatus(token: token, leagueId: membership.leagueId)
             async let loadedPostseasonScores: [CfbPostseasonScore] = membership.leagues.sportId.lowercased() == "cfb" && membership.leagues.currentWeek >= membership.leagues.regularSeasonWeeks + 2
-                ? SupabaseAPI.cfbPostseasonScoreboard(token: token, leagueId: membership.leagueId, seasonKey: Calendar.current.component(.year, from: Date()))
+                ? SupabaseAPI.cfbPostseasonScoreboard(token: token, leagueId: membership.leagueId, seasonKey: PostseasonSync.year())
                 : []
             standings = try await loadedStandings
+            competitiveStatus = try? await loadedCompetitiveStatus
             let trophies = (try? await loadedTrophies) ?? []
             let postseasonScores = (try? await loadedPostseasonScores) ?? []
             postseasonScoreByUser = Dictionary(uniqueKeysWithValues: postseasonScores.map { ($0.userId, $0) })
@@ -1777,24 +2416,16 @@ struct StandingsView: View {
                     group.addTask { (player.userId, (try? await SupabaseAPI.profileAchievements(token: token, userId: player.userId)) ?? []) }
                 }
                 for await (userId, achievements) in group {
-                    let creatorPoints = AppIdentity.isCreator(userId) && !achievements.contains(where: { $0.code == "the_commissioner" || $0.code == "the_creator" }) ? PromotionPoints.points(for: "the_creator") : 0
                     let player = standings.first { $0.userId == userId }
-                    let cheevoPoints = PromotionPoints.total(for: achievements) + creatorPoints
+                    let cheevoPoints = LeagueStandingsRanking.achievementPoints(achievements, userID: userId)
                     cheevoPointsByUser[userId] = cheevoPoints
                     ranks[userId] = CareerRanks.resolve(points: cheevoPoints, seasons: (player?.weeksPlayed ?? 0) / 10, sports: 1, minimumRankId: LegacyCareerRecords.minimumRankFloor(for: userId, liveFloor: player?.profiles?.careerRankFloor))
                 }
             }
-            standings.sort { left, right in
-                let leftTotal = left.totalPoints + postseasonScoreByUser[left.userId, default: CfbPostseasonScore(userId: left.userId, bowlScore: nil, cfpScore: nil, postseasonTotal: 0)].postseasonTotal
-                let rightTotal = right.totalPoints + postseasonScoreByUser[right.userId, default: CfbPostseasonScore(userId: right.userId, bowlScore: nil, cfpScore: nil, postseasonTotal: 0)].postseasonTotal
-                if leftTotal != rightTotal { return leftTotal > rightTotal }
-                let leftCheevoPoints = cheevoPointsByUser[left.userId, default: 0]
-                let rightCheevoPoints = cheevoPointsByUser[right.userId, default: 0]
-                if leftCheevoPoints != rightCheevoPoints { return leftCheevoPoints > rightCheevoPoints }
-                let nameOrder = left.name.localizedCaseInsensitiveCompare(right.name)
-                if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
-                return left.userId.uuidString < right.userId.uuidString
-            }
+            achievementPointsByUser = cheevoPointsByUser
+            standings = LeagueStandingsRanking.ordered(standings,
+                totals: LeagueStandingsRanking.totals(standings, postseason: postseasonScoreByUser.mapValues(\.postseasonTotal)),
+                achievementPoints: cheevoPointsByUser)
             careerRankByUser = ranks
             await refreshLiveProjection()
             errorMessage = nil
@@ -1807,33 +2438,12 @@ struct StandingsView: View {
         guard let token = auth.token, let membership = activeMembership else { return }
         do {
             guard let card = try await SupabaseAPI.weekCard(token: token, leagueId: membership.leagueId, weekNumber: membership.leagues.currentWeek),
-                  card.cardGames.contains(where: { $0.startTime.flatMap { ISO8601DateFormatter().date(from: $0) }.map { $0 <= Date() } == true })
+                  MyLeaguesScoring.hasStarted(card: card)
             else { liveProjectionActive = false; liveProjectionStale = false; return }
-            async let feed = SupabaseAPI.footballScores(token: token, leagueId: membership.leagueId, sportId: membership.leagues.sportId)
+            async let feed = SupabaseAPI.footballScores(token: token, leagueId: membership.leagueId, sportId: membership.leagues.sportId, weekNumber: card.weekNumber)
             async let board = SupabaseAPI.weekBoard(token: token, leagueId: membership.leagueId, weekNumber: membership.leagues.currentWeek)
             let (scores, picks) = try await (feed, board)
-            let eventsByGame = Dictionary(uniqueKeysWithValues: card.cardGames.compactMap { game in
-                scores.events.first(where: { scoreEvent($0, matches: game) }).map { (game.id, $0) }
-            })
-            var projections: [UUID: Int] = [:]
-            for standing in standings {
-                guard let player = picks.first(where: { $0.userId == standing.userId }), player.totalPoints == nil else {
-                    projections[standing.userId] = standing.totalPoints
-                    continue
-                }
-                var liveWeek = 0
-                for selected in player.pickGames {
-                    guard let game = card.cardGames.first(where: { $0.id == selected.cardGameId }),
-                          let event = eventsByGame[game.id],
-                          let home = scoreValue(team: event.homeTeam, in: event),
-                          let away = scoreValue(team: event.awayTeam, in: event),
-                          let leader = projectedATSWinner(game: game, homeScore: home, awayScore: away),
-                          leader == selected.side else { continue }
-                    liveWeek += selected.confidence * (selected.isBestBet ? 2 : 1)
-                }
-                projections[standing.userId] = standing.totalPoints + liveWeek
-            }
-            liveProjectionByUser = projections
+            liveProjectionByUser = LeagueStandingsRanking.projectedTotals(card: card, standings: standings, picks: picks, events: scores.events)
             liveProjectionActive = true
             liveProjectionStale = scores.stale == true
         } catch {
@@ -1842,32 +2452,38 @@ struct StandingsView: View {
         }
     }
 
-    private func scoreEvent(_ event: FootballScoreEvent, matches game: CardGame) -> Bool {
-        normalizedFootballTeam(event.homeTeam) == normalizedFootballTeam(game.homeTeam)
-            && normalizedFootballTeam(event.awayTeam) == normalizedFootballTeam(game.awayTeam)
-    }
 
-    private func scoreValue(team: String, in event: FootballScoreEvent) -> Int? {
-        Int(event.scores.first(where: { normalizedFootballTeam($0.name) == normalizedFootballTeam(team) })?.score ?? "")
-    }
+}
 
-    private func projectedATSWinner(game: CardGame, homeScore: Int, awayScore: Int) -> String? {
-        let favorite = game.favorite == "away" ? "away" : "home"
-        let margin = favorite == "away" ? Double(awayScore - homeScore) : Double(homeScore - awayScore)
-        let line = abs(game.spread)
-        guard abs(margin - line) >= 0.000_1 else { return nil }
-        return margin > line ? favorite : (favorite == "home" ? "away" : "home")
+private struct StandingMovementBadge: View {
+    let change: Int
+
+    private var color: Color { change > 0 ? .green : (change < 0 ? .red : .blue) }
+    private var symbol: String { change > 0 ? "▲" : (change < 0 ? "▼" : "—") }
+    private var amount: String { change == 0 ? "" : " \(abs(change))" }
+
+    var body: some View {
+        Text("\(symbol)\(amount)")
+            .font(.system(size: 9, weight: .black).monospacedDigit())
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.14), in: Capsule())
+            .overlay(Capsule().stroke(color.opacity(0.55), lineWidth: 0.75))
+            .accessibilityLabel(change > 0 ? "Moved up \(change) places" : (change < 0 ? "Dropped \(abs(change)) places" : "Rank unchanged"))
     }
 }
 
 private struct StandingRankCard: View {
     let rank: Int
+    var rankLabel: String? = nil
     let standing: Standing
     let sportId: String
     let trophy: ProfileTrophy?
     let careerRank: CareerRankProgress
     let postseasonScore: CfbPostseasonScore?
     let projectedPoints: Int?
+    let rankMovement: Int
     let onOpenProfile: () -> Void
     let onOpenTrophy: () -> Void
     private var identity: SportIdentity { SportIdentity(sportId) }
@@ -1893,13 +2509,18 @@ private struct StandingRankCard: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
-            ZStack {
-                if rank <= 3 {
-                    Circle().fill(medal.opacity(0.14))
-                    Circle().stroke(medal.opacity(0.75), lineWidth: 1.5)
+            VStack(spacing: 4) {
+                ZStack {
+                    if rank <= 3 {
+                        Circle().fill(medal.opacity(0.14))
+                        Circle().stroke(medal.opacity(0.75), lineWidth: 1.5)
+                    }
+                    Text(rankLabel ?? "\(rank)").font(rank == 1 ? .title.weight(.black) : .headline.weight(.black)).monospacedDigit().foregroundStyle(medal)
                 }
-                Text("\(rank)").font(rank == 1 ? .title.weight(.black) : .headline.weight(.black)).monospacedDigit().foregroundStyle(medal)
-            }.frame(width: 37, height: rank == 1 ? 54 : 48)
+                .frame(width: 37, height: rank == 1 ? 48 : 42)
+                StandingMovementBadge(change: rankMovement)
+            }
+            .frame(width: 42)
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .center, spacing: 10) {
                     ProfileAvatar(
@@ -1914,6 +2535,9 @@ private struct StandingRankCard: View {
                         Text(displayName)
                             .font(rank == 1 ? .title3.weight(.black) : .headline.weight(.black))
                             .lineLimit(2).minimumScaleFactor(0.82)
+                        if let supporterNumber = standing.profiles?.foundingSupporterNumber {
+                            PatreonSupporterStamp(number: supporterNumber, compact: true)
+                        }
                         HStack(spacing: 5) {
                             Circle().fill(isRecentlySeen ? (identity.isNFL ? Color.cyan : Color.green) : Color.white.opacity(0.28)).frame(width: 6, height: 6)
                             Text("\(standing.weeksPlayed) WKS · \(lastSeenLabel)")
@@ -2037,7 +2661,9 @@ private struct PublicPlayerProfileView: View {
     @State private var leagueStandings: [Standing] = []
     @State private var selectedAchievement: ProfileAchievement?
     @State private var selectedTrophy: ProfileTrophy?
+    @State private var weeklyHonorCounts = WeeklyHonorCounts.empty
     @State private var loading = true
+    @State private var earnedSwagExpanded = false
     private var identity: SportIdentity { SportIdentity(sportId) }
 
     var body: some View {
@@ -2051,6 +2677,9 @@ private struct PublicPlayerProfileView: View {
                         ProfileAvatar(urlString: standing.profiles?.avatarURL, name: standing.name, size: 110, borderId: standing.profiles?.equippedBorderId, accent: identity.isNFL ? .cyan : .green)
                         ProfileRankPlacard(progress: profileRankProgress, isOwner: auth.user?.id == standing.userId, sportId: sportId)
                         Text(standing.name).font(.system(size: 32, weight: .black)).fontWidth(.condensed)
+                        if let supporterNumber = standing.profiles?.foundingSupporterNumber {
+                            PatreonSupporterStamp(number: supporterNumber)
+                        }
                         Text("\(conferenceLabel) · PUBLIC RECORD")
                             .font(.system(size: 9, weight: .black)).tracking(1.4).foregroundStyle(identity.isNFL ? .red : .green)
                     }
@@ -2075,22 +2704,30 @@ private struct PublicPlayerProfileView: View {
                         perfectWeeks: standing.perfectWeeks,
                         bestBetHits: standing.bestBetHits, bestBetTotal: standing.bestBetTotal,
                         propHits: standing.propHits, propTotal: standing.propTotal,
+                        crownCount: weeklyHonorCounts.crowns, shameCount: weeklyHonorCounts.shames,
                         sportId: sportId
                     )
                     ProfileRivalryCard(player: standing, standings: leagueStandings, sportId: sportId)
 
-                    sectionLabel("EARNED CHEEVOS", detail: "NO LOCKED SHELLS. ONLY RECEIPTS.")
-                    if loading {
-                        ProgressView("Opening the evidence locker…").tint(identity.isNFL ? .cyan : .green).padding(26)
-                    } else if displayAchievements.isEmpty {
-                        Text("No cheevos on file. Their publicist has declined to comment.")
-                            .font(.subheadline.weight(.bold)).foregroundStyle(.white.opacity(0.64))
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            ForEach(displayAchievements) { achievement in
-                                Button { selectedAchievement = achievement } label: { AchievementArtifactTile(achievement: achievement, sportId: sportId) }
-                                    .buttonStyle(.plain)
+                    Button { withAnimation(.snappy) { earnedSwagExpanded.toggle() } } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("EARNED SWAG").font(.caption.weight(.black)).tracking(1.7)
+                                Text("\(displayAchievements.count) RECEIPT\(displayAchievements.count == 1 ? "" : "S") · TAP TO \(earnedSwagExpanded ? "CLOSE" : "SNOOP")").font(.system(size: 8, weight: .black)).tracking(0.8).foregroundStyle(.white.opacity(0.5))
+                            }
+                            Spacer(); Image(systemName: earnedSwagExpanded ? "chevron.up" : "chevron.down")
+                        }.foregroundStyle(identity.accent).padding(14).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 14))
+                    }.buttonStyle(.plain)
+                    if earnedSwagExpanded {
+                        if loading {
+                            ProgressView("Opening the evidence locker…").tint(identity.accent).padding(26)
+                        } else if displayAchievements.isEmpty {
+                            Text("No swag on file. Their publicist has declined to comment.").font(.subheadline.weight(.bold)).foregroundStyle(.white.opacity(0.64)).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                                ForEach(displayAchievements) { achievement in
+                                    Button { selectedAchievement = achievement } label: { AchievementArtifactTile(achievement: achievement, sportId: sportId) }.buttonStyle(.plain)
+                                }
                             }
                         }
                     }
@@ -2104,7 +2741,7 @@ private struct PublicPlayerProfileView: View {
                         ForEach(displayTrophies) { trophy in
                             Button { selectedTrophy = trophy } label: {
                                 HStack(spacing: 13) {
-                                    Image(systemName: trophy.trophyType == "toilet_bowl" ? "toilet.fill" : "trophy.fill").font(.title2.weight(.black)).foregroundStyle(.yellow).frame(width: 42)
+                                    TrophyRowIcon(trophyType: trophy.trophyType, trophyDesignId: trophy.trophyDesignId, size: 42)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(trophyTitle(trophy.trophyType)).font(.headline.weight(.black))
                                         Text(trophy.subtitle ?? "\(String(trophy.seasonYear)) · Permanent record").font(.caption).foregroundStyle(.secondary)
@@ -2168,29 +2805,39 @@ private struct PublicPlayerProfileView: View {
         VStack(alignment: .leading, spacing: 2) { Text(title).font(.caption2.weight(.black)).tracking(1.7).foregroundStyle(identity.isNFL ? .cyan : .yellow); Text(detail).font(.system(size: 8, weight: .black)).tracking(1).foregroundStyle(.white.opacity(0.38)) }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
     }
     private func trophyTitle(_ type: String) -> String {
-        switch type { case "championship": return "LEAGUE CHAMPION"; case "toilet_bowl": return "TOILET BOWL"; case "crystal_ball": return "VILLAGE NERD"; case "nfc_championship": return "NFC CHAMPIONSHIP"; default: return type.replacingOccurrences(of: "_", with: " ").uppercased() }
+        trophyDisplayTitle(type)
     }
     private func load() async {
         guard let token = auth.token else { return }
         let viewer = auth.user
         let preferredLeagueId = auth.selectedLeagueId
+        let activeLeague: LeagueMembership?
+        if let viewer {
+            activeLeague = try? await SupabaseAPI.activeLeague(token: token, userId: viewer.id, preferredLeagueId: preferredLeagueId)
+        } else {
+            activeLeague = nil
+        }
         async let loadedAchievements = SupabaseAPI.profileAchievements(token: token, userId: standing.userId)
         async let loadedTrophies = SupabaseAPI.profileTrophies(token: token, userId: standing.userId)
         async let loadedFavoriteTeam = SupabaseAPI.favoriteTeam(token: token, userId: standing.userId, sportId: sportId)
         async let loadedStandings: [Standing] = {
             if let leagueStandingsOverride { return leagueStandingsOverride }
-            guard let viewer,
-                  let active = try? await SupabaseAPI.activeLeague(token: token, userId: viewer.id, preferredLeagueId: preferredLeagueId)
-            else { return [] }
-            return (try? await SupabaseAPI.standings(token: token, leagueId: active.leagueId)) ?? []
+            guard let activeLeague else { return [] }
+            return (try? await SupabaseAPI.standings(token: token, leagueId: activeLeague.leagueId)) ?? []
+        }()
+        async let loadedEditions: [GazetteEditionRow] = {
+            guard let activeLeague else { return [] }
+            return (try? await SupabaseAPI.gazetteEditions(token: token, leagueId: activeLeague.leagueId)) ?? []
         }()
         achievements = (try? await loadedAchievements) ?? []
         trophies = (try? await loadedTrophies) ?? []
         favoriteTeam = try? await loadedFavoriteTeam
         leagueStandings = await loadedStandings
+        weeklyHonorCounts = WeeklyHonorCounts.resolve(editions: await loadedEditions, playerName: standing.name)
         loading = false
         if let viewer {
-            // Only opening this screen records a visit; background rank lookups do not.
+            // Only the actual profile screen records a visit. Background ranking
+            // lookups must never grant Profile Peeker.
             try? await SupabaseAPI.recordProfileVisit(token: token, viewerId: viewer.id, viewedUserId: standing.userId)
         }
     }
@@ -2236,15 +2883,18 @@ private struct PlayerProfileRouteView: View {
 struct HomeView: View {
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("warroom.practice-card.completed") private var practiceCardCompleted = false
     let leagueOverride: LeagueMembership?
     let onOpenPicks: () -> Void
     let onOpenStandings: () -> Void
     let onOpenLocker: () -> Void
     @State private var membership: LeagueMembership?
     @State private var memberships: [LeagueMembership] = []
+    @State private var leagueAttention: [LeagueAttention] = []
     @State private var card: WeekCard?
     @State private var pick: PlayerPick?
-    @State private var crystalBallPick: CrystalBallPick?
+    @State private var favoriteTeamId: String?
     @State private var standings: [Standing] = []
     @State private var announcements: [Announcement] = []
     @State private var lockerMessages: [LockerMessage] = []
@@ -2255,12 +2905,21 @@ struct HomeView: View {
     @State private var homeScores: [UUID: SyncedFootballScore] = [:]
     @State private var homeScoreStatus: String?
     @State private var regularScorecards: [RegularSeasonScorecard] = []
+    @State private var latestWeeklyHonors: GazetteEditionRow?
+    @State private var seasonCloseout: LeagueSeasonCloseout?
+    @State private var leagueTrophies: [ProfileTrophy] = []
+    @State private var nextSeasonWindow: SportSeasonWindow?
     @State private var showingRegularScorecard = false
     @State private var regularScorecardToShowID: String?
+    @State private var showingNewDispatch = false
+    @State private var competitiveStatus: CompetitiveLeagueStatus?
+    @State private var cfbPollSnapshot: CfbPollSnapshot?
     @State private var loading = true
     @State private var loadError: String?
     @State private var clock = Date()
     @State private var showingFeedbackFallback = false
+    @State private var showingMoreFromWarRoom = false
+    @State private var showingRoomOperations = false
 
     init(leagueOverride: LeagueMembership? = nil, onOpenPicks: @escaping () -> Void, onOpenStandings: @escaping () -> Void, onOpenLocker: @escaping () -> Void) {
         self.leagueOverride = leagueOverride
@@ -2271,7 +2930,9 @@ struct HomeView: View {
 
     var body: some View {
         ZStack {
-            if let membership, membership.leagues.sportId.lowercased() == "cfb", membership.leagues.currentWeek == 13 {
+            if let seasonal = SeasonalSkin.active(on: clock) {
+                SeasonalWarRoomBackdrop(skin: seasonal)
+            } else if let membership, membership.leagues.sportId.lowercased() == "cfb", membership.leagues.currentWeek == 13 {
                 CfbRivalryWeekBackdrop()
             } else if let membership, membership.leagues.sportId.lowercased() == "nfl" {
                 NflHomeBackdrop(phase: NflSeasonPhase.phase(week: membership.leagues.currentWeek))
@@ -2298,11 +2959,12 @@ struct HomeView: View {
                         let isNFL = membership.leagues.sportId.lowercased() == "nfl"
                         let isCommissioner = auth.user.map { membership.isCommissioner(userId: $0.id) } ?? false
                         let isRivalryWeek = membership.leagues.sportId.lowercased() == "cfb" && membership.leagues.currentWeek == 13
-                        let needsCrystalBall = membership.leagues.crystalBallEnabled && crystalBallPick == nil
+                        let needsFavoriteTeam = favoriteTeamId == nil
                         let ownSubmittedUserIds: Set<UUID> = pick != nil ? Set(auth.user.map { [$0.id] } ?? []) : []
                         let visibleSubmittedUserIds = submittedUserIds.union(ownSubmittedUserIds)
                         let visibleSubmissionCount = visibleSubmittedUserIds.count
                         let firstKickoff = card?.cardGames.compactMap { footballKickoffDate($0.startTime) }.min()
+                        let missionKickoff = firstKickoff ?? footballWeekMissionKickoff(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek)
                         let kickoffStarted = firstKickoff.map { clock >= $0 } ?? false
                         if isCommissioner, !pendingJoinRequests.isEmpty {
                             NavigationLink { LeagueManagementView(membership: membership) } label: {
@@ -2317,7 +2979,7 @@ struct HomeView: View {
                                 week: membership.leagues.currentWeek,
                                 dateRange: footballWeekDateRangeLabel(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek),
                                 commissioner: isCommissioner,
-                                kickoff: firstKickoff
+                                kickoff: missionKickoff
                             )
                         } else {
                             HomeCommandHeader(
@@ -2326,47 +2988,79 @@ struct HomeView: View {
                                 week: membership.leagues.currentWeek,
                                 dateRange: footballWeekDateRangeLabel(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek),
                                 commissioner: isCommissioner,
-                                kickoff: firstKickoff
+                                kickoff: missionKickoff
                             )
                         }
-                        ShareLink(
-                            item: LeagueInvitation.appStoreURL,
-                            subject: Text("Join \(membership.leagues.name) on War Room Pick’Em"),
-                            message: Text(LeagueInvitation.message(
+                        HStack(spacing: 10) {
+                            LeagueInviteShareButton(
+                                leagueId: membership.leagueId,
                                 leagueName: membership.leagues.name,
                                 sportId: membership.leagues.sportId,
                                 code: membership.leagues.code
-                            ))
-                        ) {
-                            InviteShareLabel(code: membership.leagues.code, isNFL: isNFL)
+                            ) {
+                                CompactHomeUtilityButton(
+                                    title: "SHARE · \(membership.leagues.code.uppercased())",
+                                    icon: "square.and.arrow.up",
+                                    accent: isNFL ? .cyan : .green
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Share \(membership.leagues.name) invitation")
+                            NavigationLink { LeagueCommandCenterView(memberships: memberships) } label: {
+                                CompactHomeUtilityButton(
+                                    title: "SWITCH LEAGUE",
+                                    icon: isNFL ? "football.fill" : "antenna.radiowaves.left.and.right",
+                                    accent: isNFL ? .cyan : .green,
+                                    isLeagueSwitcher: true,
+                                    playerBadgeCount: LeagueAttentionSummary(attention: leagueAttention).playerLeagueCount,
+                                    commandBadgeCount: LeagueAttentionSummary(attention: leagueAttention).commissionerLeagueCount
+                                )
+                            }
+                            .buttonStyle(WarRoomCardButtonStyle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Share \(membership.leagues.name) invitation")
-                        Link(destination: AppLinks.patreon) {
-                            PatreonSupportCard(sportId: membership.leagues.sportId)
+                        if let userId = auth.user?.id,
+                           standings.first(where: { $0.userId == userId })?.weeksPlayed == 0 {
+                            if !practiceCardCompleted {
+                                NavigationLink { PracticeCardView(onComplete: onOpenPicks) } label: {
+                                    StatusCard(
+                                        kicker: "YOUR NEXT STEP · 60-SECOND WALKTHROUGH",
+                                        title: "Run a Practice Card",
+                                        detail: "Pick three games, assign confidence once each, and mark a Best Bet. Nothing counts until you enter the live room.",
+                                        icon: "figure.run.circle.fill",
+                                        featured: true,
+                                        accent: .yellow,
+                                        actionLabel: "START PRACTICE"
+                                    )
+                                }.buttonStyle(WarRoomCardButtonStyle())
+                            } else if card != nil, pick == nil {
+                                Button(action: onOpenPicks) {
+                                    StatusCard(
+                                        kicker: "YOUR NEXT STEP · PRACTICE COMPLETE",
+                                        title: "Make Your Live Picks",
+                                        detail: "Same flow. Real games. This one goes on the permanent receipt.",
+                                        icon: "checkmark.seal.fill",
+                                        featured: true,
+                                        accent: isNFL ? .cyan : .green,
+                                        actionLabel: "OPEN LIVE CARD"
+                                    )
+                                }.buttonStyle(WarRoomCardButtonStyle())
+                            }
                         }
-                        .buttonStyle(WarRoomCardButtonStyle())
-                        .accessibilityHint("Opens the War Room Pick’em Patreon page outside the app")
+                        if let honors = weeklyHonorsPresentation {
+                            WeeklyHonorsHomeDisplay(presentation: honors, isNFL: isNFL)
+                        }
+                        if let reigningChampion {
+                            ReigningChampionHomeCard(presentation: reigningChampion, nextSeasonWindow: nextSeasonWindow)
+                        }
                         if isCommissioner {
                             NavigationLink { CommissionerCommandCenterView(membership: membership, standings: standings, submittedUserIds: visibleSubmittedUserIds) } label: {
-                                if isNFL {
-                                    NflPrimaryActionCard(
-                                        kicker: "COMMISSIONER CONTROL · LEAGUE OPERATIONS",
-                                        title: "Commissioner Command",
-                                        detail: pendingJoinRequests.isEmpty ? "Cards, scores, roster, AFC/NFC groups, and season control." : "\(pendingJoinRequests.count) join request\(pendingJoinRequests.count == 1 ? "" : "s") waiting · cards · scores · roster · season control.",
-                                        icon: "person.3.sequence.fill"
-                                    )
-                                } else {
-                                    StatusCard(
-                                        kicker: "COMMISSIONER CONTROL · LEAGUE OPERATIONS",
-                                        title: "Commissioner Command",
-                                        detail: pendingJoinRequests.isEmpty ? "Cards, scores, roster, conferences, and season control from one place." : "\(pendingJoinRequests.count) join request\(pendingJoinRequests.count == 1 ? "" : "s") waiting · cards · scores · roster · conferences.",
-                                        icon: "person.3.sequence.fill",
-                                        featured: true,
-                                        accent: .cyan,
-                                        actionLabel: "OPEN COMMAND"
-                                    )
-                                }
+                                CompactHomeRow(
+                                    kicker: "COMMISSIONER COMMAND",
+                                    title: pendingJoinRequests.isEmpty ? "Manage your league" : "\(pendingJoinRequests.count) join request\(pendingJoinRequests.count == 1 ? "" : "s") waiting",
+                                    icon: "person.3.sequence.fill",
+                                    accent: isNFL ? .cyan : .green,
+                                    prominent: true
+                                )
                             }.buttonStyle(WarRoomCardButtonStyle())
                             if !pendingJoinRequests.isEmpty {
                                 NavigationLink { JoinRequestsView(membership: membership) } label: {
@@ -2401,7 +3095,15 @@ struct HomeView: View {
                         } else if isNFL {
                             NflPhaseHomeBanner(phase: NflSeasonPhase.phase(week: membership.leagues.currentWeek))
                         }
-                        if let scorecard = latestScorecard {
+                        if needsFavoriteTeam {
+                            NavigationLink { FavoriteTeamPickerView(sportId: membership.leagues.sportId, selectedTeamId: $favoriteTeamId) } label: {
+                                if isNFL {
+                                    NflPrimaryActionCard(kicker: "REQUIRED · TEAM LOYALTY", title: "Choose Your NFL Team", detail: "Declare it once. You can change it later from Profile.", icon: "heart.fill", urgent: true)
+                                } else {
+                                    StatusCard(kicker: "🚨 REQUIRED · TEAM LOYALTY", title: "CHOOSE YOUR FAVORITE TEAM", detail: "Declare it once. It follows you across every CFB league and stays editable in Profile.", icon: "heart.fill", featured: true, accent: .red, emergency: true)
+                                }
+                            }.buttonStyle(WarRoomCardButtonStyle())
+                        } else if let scorecard = latestScorecard {
                             NavigationLink { PostseasonScorecardView(scorecard: scorecard, sportId: membership.leagues.sportId) } label: {
                                 StatusCard(
                                     kicker: "WEEK \(scorecard.weekNumber) RESULTS · CERTIFIED RECEIPT",
@@ -2415,21 +3117,16 @@ struct HomeView: View {
                                 )
                             }.buttonStyle(WarRoomCardButtonStyle())
                         }
-                        NavigationLink { LeagueCommandCenterView(memberships: memberships) } label: {
-                            ActiveLeagueSwitchCard(membership: membership, isNFL: isNFL)
-                        }.buttonStyle(WarRoomCardButtonStyle())
                         if membership.leagues.usesCfbPostseasonBoard {
                             NavigationLink { CfbPostseasonHubView(membership: membership) } label: {
-                                StatusCard(kicker: "CFB POSTSEASON · WEEK \(membership.leagues.currentWeek)", title: "Open the Bowl Board", detail: "View the bowl field and your CFP selections.", icon: "ticket.fill", accent: .yellow)
+                                SyncedPostseasonView(membership: membership, compact: true)
                             }.buttonStyle(WarRoomCardButtonStyle())
                         } else if let scorecard = unreadRegularScorecard {
                             Button { openRegularScorecard(scorecard) } label: {
                                 UnreadWeekResultCard(scorecard: scorecard, sportId: membership.leagues.sportId)
                             }.buttonStyle(WarRoomCardButtonStyle())
-                        } else if isNFL && needsCrystalBall {
-                            NavigationLink { CrystalBallView(membership: membership) } label: {
-                                NflPrimaryActionCard(kicker: "SEASON-LONG CALL · REQUIRED", title: "Name Your Champion", detail: "Make the call before the evidence arrives. The receipt follows you all season.", icon: "sparkles", urgent: true)
-                            }.buttonStyle(WarRoomCardButtonStyle())
+                        } else if isNFL && card == nil && isCommissioner && !SeasonCardBuildGate.allowsBuild(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek) {
+                            PreseasonBuildLockCard(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek)
                         } else if isNFL && card == nil && isCommissioner {
                             NavigationLink { CommissionerCardBuilderView(membership: membership) } label: {
                                 NflPrimaryActionCard(kicker: "COMMISSIONER CONTROL · WEEK \(membership.leagues.currentWeek)", title: "Set the Prime-Time Slate", detail: "Choose five games from the Thursday-to-Monday board, then set the prop.", icon: "rectangle.3.group.fill", urgent: true)
@@ -2453,18 +3150,16 @@ struct HomeView: View {
                             .accessibilityLabel("Live Week \(membership.leagues.currentWeek) scoreboard. Open the Board.")
                         } else if isNFL && pick == nil {
                             Button(action: onOpenPicks) {
-                                NflPrimaryActionCard(kicker: "YOU ARE ON THE CLOCK · WEEK \(membership.leagues.currentWeek)", title: "Build Your Sunday Card", detail: "Five games. Confidence points. One Best Bet. No preseason excuses.", icon: "football.fill", urgent: true)
+                                CompactWeekReadyCard(week: membership.leagues.currentWeek, submitted: visibleSubmissionCount, total: standings.count, isNFL: true, commissioner: false)
                             }.buttonStyle(WarRoomCardButtonStyle())
                         } else if isNFL && isCommissioner {
                             NavigationLink { CommissionerCommandCenterView(membership: membership, standings: standings, submittedUserIds: visibleSubmittedUserIds) } label: {
-                                NflPrimaryActionCard(kicker: "COMMISSIONER GAME-DAY DESK", title: "\(visibleSubmissionCount) of \(standings.count) cards are in", detail: "Open attendance, chase the holdouts, and verify the room before kickoff.", icon: "person.2.badge.gearshape.fill")
+                                CompactWeekReadyCard(week: membership.leagues.currentWeek, submitted: visibleSubmissionCount, total: standings.count, isNFL: true, commissioner: true)
                             }.buttonStyle(WarRoomCardButtonStyle())
                         } else if isNFL {
-                            NflPrimaryActionCard(kicker: "CARD FILED · WEEK \(membership.leagues.currentWeek)", title: "You’re set for kickoff", detail: "Your card is saved. The board opens game by game.", icon: "checkmark.seal.fill")
-                        } else if needsCrystalBall {
-                            NavigationLink { CrystalBallView(membership: membership) } label: {
-                                StatusCard(kicker: "🚨 REQUIRED · LOOK HERE FIRST", title: "PICK CRYSTAL BALL NOW", detail: "Choose the champion before you do anything else. Revisionist history is not a feature.", icon: "exclamationmark.triangle.fill", featured: true, accent: .red, emergency: true)
-                            }.buttonStyle(WarRoomCardButtonStyle())
+                            CompactHomeRow(kicker: "CARD FILED · WEEK \(membership.leagues.currentWeek)", title: "You’re set for kickoff", icon: "checkmark.seal.fill", accent: .cyan)
+                        } else if card == nil && isCommissioner && !SeasonCardBuildGate.allowsBuild(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek) {
+                            PreseasonBuildLockCard(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek)
                         } else if card == nil && isCommissioner {
                             NavigationLink { CommissionerCardBuilderView(membership: membership) } label: {
                                 StatusCard(kicker: isRivalryWeek ? "🚨 DO THIS NEXT · RIVALRY DESK" : "🚨 DO THIS NEXT · COMMISSIONER", title: isRivalryWeek ? "Build the Rivalry Card" : "Build This Week’s Card", detail: isRivalryWeek ? "Pick five grudge games. Family, geography, trophies, and good judgment are all suspended." : "Pick five games, add one prop, then give the room something to argue about.", icon: isRivalryWeek ? "bolt.horizontal.fill" : "hammer.fill", featured: true, accent: .red, emergency: true, actionLabel: "OPEN COMMAND")
@@ -2488,16 +3183,16 @@ struct HomeView: View {
                             .accessibilityLabel("Live Week \(membership.leagues.currentWeek) scoreboard. Open the Board.")
                         } else if pick == nil {
                             Button(action: onOpenPicks) {
-                                StatusCard(kicker: isRivalryWeek ? "🚨 DO THIS NEXT · HATE WEEK" : "🚨 DO THIS NEXT · WEEK \(membership.leagues.currentWeek)", title: isRivalryWeek ? "Choose Your Enemies" : "Make Your Picks", detail: isRivalryWeek ? "Five rivalry games. One Best Bet. Every bad decision becomes family evidence." : "Spreads, confidence, Best Bet, and the weekly prop are ready.", icon: isRivalryWeek ? "flame.fill" : "arrow.right.circle.fill", featured: true, accent: .red, emergency: true, actionLabel: "MAKE PICKS")
+                                CompactWeekReadyCard(week: membership.leagues.currentWeek, submitted: visibleSubmissionCount, total: standings.count, isNFL: false, commissioner: false)
                             }.buttonStyle(WarRoomCardButtonStyle())
                         } else if isCommissioner {
                             NavigationLink {
                                 CommissionerCommandCenterView(membership: membership, standings: standings, submittedUserIds: visibleSubmittedUserIds)
                             } label: {
-                                StatusCard(kicker: "CARD IS LIVE · COMMISSIONER VIEW", title: "Week \(membership.leagues.currentWeek) is ready", detail: "\(visibleSubmissionCount) of \(standings.count) have submitted. Tap for the attendance sheet.", icon: "person.2.badge.gearshape.fill", featured: true, actionLabel: "OPEN COMMAND")
+                                CompactWeekReadyCard(week: membership.leagues.currentWeek, submitted: visibleSubmissionCount, total: standings.count, isNFL: false, commissioner: true)
                             }.buttonStyle(WarRoomCardButtonStyle())
                         } else {
-                            StatusCard(kicker: "YOU’RE CAUGHT UP", title: "Week \(membership.leagues.currentWeek) is locked", detail: "Your work here is done. Suspicious, but true.", icon: "checkmark.seal.fill", featured: true)
+                            CompactHomeRow(kicker: "CARD FILED · WEEK \(membership.leagues.currentWeek)", title: "You’re set for kickoff", icon: "checkmark.seal.fill", accent: .green)
                         }
 
                         if let scorecard = regularScorecards.first, !isUnread(scorecard) {
@@ -2506,103 +3201,76 @@ struct HomeView: View {
                             }.buttonStyle(WarRoomCardButtonStyle())
                         }
 
+                        MyLeaguesSection(accent: isNFL ? .cyan : .green)
+
                         if sportPoolPoll != nil || isCommissioner {
                             NavigationLink { SportPoolView(membership: membership) } label: {
-                                if isNFL {
-                                    NflPrimaryActionCard(
-                                        kicker: sportPoolPoll == nil ? "FRANCHISE EXPANSION · 7-DAY VOTE" : "EXPANSION VOTE · \(sportPoolPoll!.yesCount) IN",
-                                        title: sportPoolPoll.map { "Open a \($0.targetSportId.uppercased()) room" } ?? "Recruit the roster for another sport",
-                                        detail: sportPoolPoll.map { $0.status == "open" ? "The roster is voting. The window closes in seven days." : "The vote is closed. The willing are ready for a new room." } ?? "Let the roster decide, then move only the players who opt in.",
-                                        icon: "person.3.sequence.fill"
-                                    )
-                                } else {
-                                    StatusCard(
-                                        kicker: sportPoolPoll == nil ? "COMMISSIONER · OPEN A 7-DAY VOTE" : "RUN IT BACK · \(sportPoolPoll!.yesCount) YES",
-                                        title: sportPoolPoll.map { "\($0.targetSportId.uppercased()) wants the smoke" } ?? "Recruit this room for another sport",
-                                        detail: sportPoolPoll.map { $0.status == "open" ? "Vote before the seven-day window slams shut." : "Voting is closed. The willing are ready for extraction." } ?? "Players choose. You see who said yes. One button moves the volunteers.",
-                                        icon: "person.3.sequence.fill",
-                                        accent: .orange
-                                    )
-                                }
+                                CompactHomeRow(
+                                    kicker: "RUN IT BACK",
+                                    title: sportPoolPoll.map { "\($0.targetSportId.uppercased()) · \($0.yesCount) yes" } ?? "Recruit for another sport",
+                                    icon: "person.3.sequence.fill",
+                                    accent: .orange
+                                )
                             }.buttonStyle(WarRoomCardButtonStyle())
                         }
-                        if membership.leagues.crystalBallEnabled, let crystalBallPick {
-                            NavigationLink { CrystalBallView(membership: membership) } label: {
-                                if isNFL {
-                                    NflPrimaryActionCard(kicker: "SUPER BOWL FUTURES · PICK SEALED", title: crystalBallPick.teamName, detail: "Your preseason call is on tape. Open the futures desk to inspect it.", icon: "sparkles")
-                                } else {
-                                    StatusCard(
-                                        kicker: "SEALED PROPHECY · PERMANENT RECEIPT",
-                                        title: crystalBallPick.teamName,
-                                        detail: "The Crystal Ball remembers. Tap to inspect your prediction.",
-                                        icon: "sparkles",
-                                        accent: .green
-                                    )
-                                }
-                            }.buttonStyle(WarRoomCardButtonStyle())
-                        }
-                        if AppIdentity.isCreator(auth.user?.id) && leagueOverride == nil {
-                            NavigationLink { FoundryView(preferredSportId: membership.leagues.sportId) } label: {
-                                let foundryColor: Color = membership.leagues.sportId.lowercased() == "nfl" ? .cyan : .orange
-                                HStack(spacing: 13) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 10).fill(foundryColor.opacity(0.14))
-                                        RoundedRectangle(cornerRadius: 10).stroke(foundryColor.opacity(0.65))
-                                        Image(systemName: membership.leagues.sportId.lowercased() == "nfl" ? "football.fill" : "flame.fill").font(.title2.weight(.black)).foregroundStyle(foundryColor)
-                                    }.frame(width: 48, height: 48)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("CREATOR ACCESS · QUARANTINED")
-                                            .font(.system(size: 8, weight: .black)).tracking(1.3).foregroundStyle(foundryColor)
-                                        Text(membership.leagues.sportId.lowercased() == "nfl" ? "SUNDAY FOUNDRY" : "THE FOUNDRY").font(.headline.weight(.black)).foregroundStyle(.white)
-                                        Text("TEST THE ROOM WITHOUT TOUCHING REAL HISTORY")
-                                            .font(.system(size: 8, weight: .black)).tracking(0.6).foregroundStyle(.white.opacity(0.42))
+                        if leagueOverride == nil {
+                            let moreAccent: Color = isNFL ? .cyan : .green
+                            VStack(spacing: 0) {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) { showingMoreFromWarRoom.toggle() }
+                                } label: {
+                                    HStack(spacing: 11) {
+                                        Image(systemName: "ellipsis.circle.fill")
+                                            .font(.title3.weight(.black))
+                                            .foregroundStyle(moreAccent)
+                                        Text("MORE FROM WAR ROOM")
+                                            .font(.system(size: 12, weight: .black))
+                                            .tracking(1.1)
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        Image(systemName: showingMoreFromWarRoom ? "chevron.up" : "chevron.down")
+                                            .font(.caption.weight(.black))
+                                            .foregroundStyle(moreAccent)
                                     }
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.caption.weight(.black)).foregroundStyle(foundryColor)
+                                    .padding(.horizontal, 15)
+                                    .padding(.vertical, 14)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(14)
-                                .background(.black.opacity(0.84), in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 18, bottomTrailingRadius: 4, topTrailingRadius: 18))
-                                .overlay(alignment: .leading) { Rectangle().fill(foundryColor).frame(width: 3).padding(.vertical, 10) }
-                                .overlay(UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 18, bottomTrailingRadius: 4, topTrailingRadius: 18).stroke(foundryColor.opacity(0.42)))
-                            }.buttonStyle(WarRoomCardButtonStyle())
-                        }
+                                .buttonStyle(.plain)
 
-                        if isNFL {
-                            NflScoreboardStrip(
-                                players: standings.count,
-                                games: card?.cardGames.count ?? 0,
-                                cardStatus: isCommissioner ? "\(visibleSubmissionCount)/\(standings.count)" : (pick == nil ? "OPEN" : "FILED"),
-                                commissioner: isCommissioner
-                            )
-                        } else {
-                            HStack(spacing: 8) {
-                                HomeMetric(value: "\(standings.count)", label: "IN THE ROOM")
-                                HomeMetric(value: card.map { "\($0.cardGames.count)" } ?? "—", label: "GAMES")
-                                HomeMetric(value: isCommissioner ? "\(visibleSubmissionCount)/\(standings.count)" : (pick == nil ? "OPEN" : "SAVED"), label: isCommissioner ? "SUBMITTED" : "YOUR CARD")
-                            }
-                        }
+                                if showingMoreFromWarRoom {
+                                    Divider().overlay(moreAccent.opacity(0.25))
+                                    Link(destination: AppLinks.patreon) {
+                                        CompactHomeRow(kicker: "KEEP THE LIGHTS ON", title: "Support on Patreon", icon: "heart.fill", accent: .green, embedded: true)
+                                    }
+                                    .buttonStyle(WarRoomCardButtonStyle())
 
-                        if isNFL { NflBroadcastSectionLabel(title: "GAME-DAY DESK", detail: "STANDINGS · LOCKER ROOM · OFFICIAL FEED") }
-                        else { HomeSectionLabel(title: "ROOM OPERATIONS", detail: "AUTHORIZED PERSONNEL & DEGENERATES") }
-                        HStack(spacing: 12) {
-                            Button(action: onOpenStandings) {
-                                HomeOperationTile(kicker: isNFL ? "PLAYOFF RACE" : "INTEL", title: "Standings", detail: isNFL ? "Every game matters" : "Facts, unfortunately", icon: "chart.bar.fill", accent: isNFL ? .blue : .green)
+                                    Divider().overlay(moreAccent.opacity(0.18)).padding(.horizontal, 14)
+                                    NavigationLink { PracticeCardView(onComplete: onOpenPicks) } label: {
+                                        CompactHomeRow(kicker: "TRAINING ROOM", title: practiceCardCompleted ? "Replay the Practice Card" : "Learn the Weekly Card", icon: "figure.run.circle.fill", accent: .yellow, embedded: true)
+                                    }
+                                    .buttonStyle(WarRoomCardButtonStyle())
+
+                                    if AppIdentity.isCreator(auth.user?.id) {
+                                        Divider().overlay(moreAccent.opacity(0.18)).padding(.horizontal, 14)
+                                        NavigationLink { FoundryView(preferredSportId: membership.leagues.sportId) } label: {
+                                            CompactHomeRow(kicker: "CREATOR ACCESS · QUARANTINED", title: isNFL ? "Sunday Foundry" : "The Foundry", icon: isNFL ? "football.fill" : "flame.fill", accent: .orange, embedded: true)
+                                        }
+                                        .buttonStyle(WarRoomCardButtonStyle())
+                                    }
+                                }
                             }
-                            .buttonStyle(WarRoomCardButtonStyle())
-                            Button(action: onOpenLocker) {
-                                HomeOperationTile(kicker: isNFL ? "SIDELINE" : "COMMS", title: "Locker Room", detail: isNFL ? "Talk through the whistle" : "Choose violence", icon: "bubble.left.and.bubble.right.fill", accent: isNFL ? .red : .green)
-                            }
-                            .buttonStyle(WarRoomCardButtonStyle())
+                            .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(moreAccent.opacity(0.42), lineWidth: 1))
                         }
-                        NavigationLink { AnnouncementsView() } label: {
-                            if isNFL {
-                                NflPrimaryActionCard(kicker: announcements.filter(\.isUnread).isEmpty ? "LEAGUE OFFICE WIRE" : "\(announcements.filter(\.isUnread).count) NEW BULLETINS", title: "Official Announcements", detail: announcements.first?.title ?? "Commissioner posts, schedule notes, and room rulings.", icon: "megaphone.fill", urgent: !announcements.filter(\.isUnread).isEmpty)
-                            } else {
-                                StatusCard(kicker: announcements.filter(\.isUnread).isEmpty ? "OFFICIAL TRANSMISSION" : "\(announcements.filter(\.isUnread).count) UNREAD · EYES UP", title: "Announcements", detail: announcements.first?.title ?? "Commish posts, room updates, and official yelling.", icon: "megaphone.fill", accent: announcements.filter(\.isUnread).isEmpty ? .green : .yellow)
-                            }
-                        }.buttonStyle(WarRoomCardButtonStyle())
                         if isNFL { NflBroadcastSectionLabel(title: "POSTGAME SHOW", detail: "FINAL THIRTEEN · DISPATCH · LAST WORD") }
                         else { HomeSectionLabel(title: "FIELD REPORTS", detail: "PROPAGANDA, RUMORS, OCCASIONAL FACTS") }
+                        NavigationLink { LeagueTrophyRoomView(membership: membership) } label: {
+                            StatusCard(kicker: "LEGACY · YEAR AFTER YEAR", title: "The Trophy Room", detail: "Champions, conference crowns, Toilet Bowl, Nerd Award, and permanent league receipts.", icon: "trophy.fill", accent: .yellow)
+                        }.buttonStyle(WarRoomCardButtonStyle())
+                        if !isNFL, let poll = cfbPollSnapshot, poll.revealed {
+                            memberPollHomeLink(poll: poll, membership: membership)
+                        }
                         let postseasonIsOpen = membership.leagues.sportId.lowercased() == "nfl"
                             ? membership.leagues.currentWeek >= 19
                             : membership.leagues.currentWeek > membership.leagues.regularSeasonWeeks
@@ -2684,6 +3352,14 @@ struct HomeView: View {
                             .overlay(RoundedRectangle(cornerRadius: isNFL ? 8 : 16).stroke((isNFL ? Color.cyan : Color.green).opacity(0.42)))
                         }
                         .buttonStyle(WarRoomCardButtonStyle())
+
+                        FootballRoomOperationsSection(
+                            membership: membership,
+                            standingsCount: standings.count,
+                            gamesCount: card?.cardGames.count,
+                            cardStatus: pick == nil ? "OPEN" : "SAVED",
+                            expanded: $showingRoomOperations
+                        )
                     } else if let loadError {
                         VStack(spacing: 16) {
                             ContentUnavailableView("Room unavailable", systemImage: "wifi.exclamationmark", description: Text(loadError))
@@ -2703,10 +3379,14 @@ struct HomeView: View {
                 .padding(.bottom, 34)
             }
         }
-        .toolbar(.hidden, for: .navigationBar)
         .navigationDestination(isPresented: $showingRegularScorecard) {
             if let scorecard = regularScorecards.first(where: { $0.id == regularScorecardToShowID }) {
                 RegularSeasonScorecardView(scorecard: scorecard, sportId: membership?.leagues.sportId ?? "cfb")
+            }
+        }
+        .navigationDestination(isPresented: $showingNewDispatch) {
+            if let membership {
+                GazetteView(membership: membership)
             }
         }
         .task(id: leagueOverride?.leagueId ?? auth.selectedLeagueId) { await load() }
@@ -2735,6 +3415,9 @@ struct HomeView: View {
         .onAppear {
             if !loading { Task { await load() } }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, !loading { Task { await load() } }
+        }
         .alert("SUPPORT EMAIL COPIED", isPresented: $showingFeedbackFallback) {
             Button("OK", role: .cancel) { }
         } message: {
@@ -2757,22 +3440,42 @@ struct HomeView: View {
             async let loadedMemberships = leagueOverride == nil ? SupabaseAPI.leagueMemberships(token: token, userId: user.id) : [active]
             async let loadedCard = SupabaseAPI.weekCard(token: token, leagueId: active.leagueId, weekNumber: active.leagues.currentWeek)
             async let loadedPick = SupabaseAPI.playerPick(token: token, leagueId: active.leagueId, userId: user.id, weekNumber: active.leagues.currentWeek)
-            async let loadedCrystal = SupabaseAPI.crystalBallPick(token: token, leagueId: active.leagueId, userId: user.id)
+            async let loadedFavorite = SupabaseAPI.favoriteTeam(token: token, userId: user.id, sportId: active.leagues.sportId)
             async let loadedStandings = SupabaseAPI.standings(token: token, leagueId: active.leagueId)
             async let loadedAnnouncements = SupabaseAPI.announcements(token: token, leagueId: active.leagueId)
             async let loadedLocker = SupabaseAPI.lockerMessages(token: token, leagueId: active.leagueId)
             async let loadedSubmissions = SupabaseAPI.weekSubmittedUserIds(token: token, leagueId: active.leagueId, weekNumber: active.leagues.currentWeek)
             async let loadedSportPool = SupabaseAPI.sportPoolPoll(token: token, leagueId: active.leagueId)
+            async let loadedDispatches = SupabaseAPI.gazetteEditions(token: token, leagueId: active.leagueId)
+            async let loadedCompetitiveStatus = SupabaseAPI.competitiveLeagueStatus(token: token, leagueId: active.leagueId)
+            async let loadedCloseout = try? SupabaseAPI.latestLeagueSeasonCloseout(
+                token: token,
+                leagueId: active.leagueId,
+                sportId: active.leagues.sportId
+            )
+            async let loadedLeagueTrophies = try? SupabaseAPI.leagueTrophies(token: token, leagueId: active.leagueId)
+            async let loadedNextSeasonWindow = try? SupabaseAPI.nextSportSeasonWindow(token: token, sportId: active.leagues.sportId)
             card = try await loadedCard
             homeScores = [:]
             homeScoreStatus = nil
             pick = try await loadedPick
-            crystalBallPick = try await loadedCrystal
+            favoriteTeamId = (try? await loadedFavorite)?.teamId
             standings = try await loadedStandings
             announcements = try await loadedAnnouncements
             lockerMessages = try await loadedLocker
             submittedUserIds = try await loadedSubmissions
             sportPoolPoll = try? await loadedSportPool
+            competitiveStatus = try? await loadedCompetitiveStatus
+            cfbPollSnapshot = active.leagues.sportId.lowercased() == "cfb"
+                ? try? await SupabaseAPI.cfbPolls(token: token, leagueId: active.leagueId, week: active.leagues.currentWeek)
+                : nil
+            seasonCloseout = await loadedCloseout
+            leagueTrophies = (await loadedLeagueTrophies) ?? []
+            nextSeasonWindow = await loadedNextSeasonWindow
+            let dispatches = (try? await loadedDispatches) ?? []
+            latestWeeklyHonors = dispatches.first { edition in
+                edition.payload.crown?.names?.isEmpty == false || edition.payload.shame?.names?.isEmpty == false
+            }
             regularScorecards = (try? await SupabaseAPI.regularSeasonScorecards(token: token, leagueId: active.leagueId, userId: user.id)) ?? []
             if active.leagues.sportId.lowercased() == "cfb" {
                 let scorecards = try? await SupabaseAPI.postseasonScorecards(
@@ -2792,6 +3495,7 @@ struct HomeView: View {
                 latestScorecard = nil
             }
             memberships = (try? await loadedMemberships) ?? [active]
+            leagueAttention = await LeagueAttentionService.load(memberships: memberships, token: token, user: user)
             if active.isCommissioner(userId: user.id) {
                 pendingJoinRequests = (try? await SupabaseAPI.privateRoomJoinRequests(token: token, leagueId: active.leagueId)) ?? []
             } else {
@@ -2804,6 +3508,18 @@ struct HomeView: View {
                 card: card,
                 announcements: announcements
             )
+            if let edition = DispatchPresentationPolicy.newestUnread(
+                editions: dispatches,
+                userId: user.id,
+                leagueId: active.leagueId
+            ) {
+                DispatchPresentationPolicy.markSeen(
+                    edition,
+                    userId: user.id,
+                    leagueId: active.leagueId
+                )
+                showingNewDispatch = true
+            }
             loadError = nil
         } catch {
             loadError = error.localizedDescription
@@ -2811,8 +3527,48 @@ struct HomeView: View {
         loading = false
     }
 
+    private func memberPollHomeLink(poll: CfbPollSnapshot, membership: LeagueMembership) -> some View {
+        let context = auth.token.map {
+            CfbPollLiveContext(token: $0, leagueID: membership.leagueId, week: membership.leagues.currentWeek)
+        }
+        let title = poll.memberResults.first.map { "#1 \($0.id)" } ?? "The room poll is posted"
+        let detail = poll.official
+            ? "\(poll.filedCount) ballots counted. Open the rankings, first-place votes, and every member’s ballot."
+            : "The rankings are visible, but they do not become official until four members file ballots."
+        return NavigationLink {
+            CfbPollsPreviewView(embeddedTab: .members, liveContext: context)
+        } label: {
+            StatusCard(
+                kicker: poll.official ? "LEAGUE TOP 12 · OFFICIAL" : "LEAGUE TOP 12 · UNOFFICIAL · \(poll.filedCount) OF 4",
+                title: title,
+                detail: detail,
+                icon: "list.number",
+                accent: poll.official ? .green : .orange
+            )
+        }
+        .buttonStyle(WarRoomCardButtonStyle())
+    }
+
     private var unreadRegularScorecard: RegularSeasonScorecard? {
         regularScorecards.first(where: isUnread)
+    }
+
+    private var reigningChampion: ReigningChampionPresentation? {
+        ReigningChampionPolicy.presentation(closeout: seasonCloseout, trophies: leagueTrophies)
+    }
+
+    private var weeklyHonorsPresentation: WeeklyHonorsPresentation? {
+        guard let edition = latestWeeklyHonors else { return nil }
+        let crownName = edition.payload.crown?.names?.first
+        let shameName = edition.payload.shame?.names?.first
+        guard crownName != nil || shameName != nil else { return nil }
+        return WeeklyHonorsPresentation(
+            week: edition.weekNumber,
+            crownName: crownName,
+            crownPoints: edition.payload.crown?.pts,
+            shameName: shameName,
+            shamePoints: edition.payload.shame?.pts
+        )
     }
 
     private func scorecardReadKey(_ scorecard: RegularSeasonScorecard) -> String {
@@ -2843,7 +3599,8 @@ struct HomeView: View {
             let feed = try await SupabaseAPI.footballScores(
                 token: token,
                 leagueId: membership.leagueId,
-                sportId: membership.leagues.sportId
+                sportId: membership.leagues.sportId,
+                weekNumber: card.weekNumber
             )
             var matched = 0
             var finals = 0
@@ -2852,13 +3609,11 @@ struct HomeView: View {
                 guard let event = feed.events.first(where: {
                     normalizedFootballTeam($0.homeTeam) == normalizedFootballTeam(game.homeTeam)
                         && normalizedFootballTeam($0.awayTeam) == normalizedFootballTeam(game.awayTeam)
-                }),
-                let home = event.scores.first(where: { normalizedFootballTeam($0.name) == normalizedFootballTeam(event.homeTeam) }).flatMap({ Int($0.score) }),
-                let away = event.scores.first(where: { normalizedFootballTeam($0.name) == normalizedFootballTeam(event.awayTeam) }).flatMap({ Int($0.score) })
+                }), let synced = syncedFootballScore(event: event)
                 else { continue }
                 matched += 1
-                if event.completed { finals += 1 } else { live += 1 }
-                homeScores[game.id] = SyncedFootballScore(homeScore: home, awayScore: away, completed: event.completed)
+                if synced.completed { finals += 1 } else { live += 1 }
+                homeScores[game.id] = synced
             }
             if feed.stale == true {
                 homeScoreStatus = matched == 0 ? "SCORE FEED STALE · RETRYING" : "STALE · \(finals) FINAL · \(live) LIVE"
@@ -2882,6 +3637,108 @@ struct HomeView: View {
         if let requests = try? await SupabaseAPI.privateRoomJoinRequests(token: token, leagueId: membership.leagueId) {
             pendingJoinRequests = requests
         }
+    }
+}
+
+private struct FootballRoomOperationsSection: View {
+    let membership: LeagueMembership
+    let standingsCount: Int
+    let gamesCount: Int?
+    let cardStatus: String
+    @Binding var expanded: Bool
+
+    private var isNFL: Bool { membership.leagues.sportId.lowercased() == "nfl" }
+    private var accent: Color { isNFL ? .cyan : .green }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 11) {
+                    Image(systemName: "door.left.hand.open").font(.title3.weight(.black)).foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isNFL ? "GAME-DAY DESK" : "ROOM OPERATIONS").font(.system(size: 12, weight: .black)).tracking(1.1)
+                        Text(expanded ? "CLOSE ROOM TOOLS" : "ROOM SNAPSHOT · CRYSTAL BALL")
+                            .font(.system(size: 8, weight: .black)).tracking(0.7).foregroundStyle(.white.opacity(0.48))
+                    }
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption.weight(.black)).foregroundStyle(accent)
+                }
+                .foregroundStyle(.white).padding(14).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+
+            if expanded {
+                Divider().overlay(accent.opacity(0.24))
+                HStack(spacing: 8) {
+                    dossierStat("\(standingsCount)", "IN THE ROOM")
+                    dossierStat(gamesCount.map(String.init) ?? "—", "GAMES")
+                    dossierStat(cardStatus, "YOUR CARD")
+                }.padding(12)
+                NavigationLink { CrystalBallView(membership: membership) } label: {
+                    CompactHomeRow(kicker: "SEASON RECEIPT", title: "Crystal Ball", icon: "sparkles", accent: accent, embedded: true)
+                }.buttonStyle(WarRoomCardButtonStyle())
+            }
+        }
+        .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: isNFL ? 8 : 16))
+        .overlay(RoundedRectangle(cornerRadius: isNFL ? 8 : 16).stroke(accent.opacity(0.42)))
+    }
+
+    private func dossierStat(_ value: String, _ label: String) -> some View {
+        VStack(spacing: 3) {
+            Text(value).font(.headline.weight(.black)).foregroundStyle(.white)
+            Text(label).font(.system(size: 7, weight: .black)).tracking(0.7).foregroundStyle(.white.opacity(0.45))
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 10)
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
+    }
+}
+
+struct CompetitiveLeagueStatusBanner: View {
+    let status: CompetitiveLeagueStatus
+    let sportId: String
+    let seasonIsFrozen: Bool
+    var forceDemo = false
+
+    private var copy: CompetitiveLeagueBannerCopy {
+        CompetitiveLeagueBannerPolicy.copy(
+            status: status,
+            seasonIsFrozen: seasonIsFrozen,
+            forceDemo: forceDemo
+        )
+    }
+
+    private var accent: Color {
+        copy.isHardwareEligible ? SportIdentity(sportId).accent : .orange
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: copy.isHardwareEligible ? "trophy.fill" : "exclamationmark.shield.fill")
+                .font(.title2.weight(.black))
+                .foregroundStyle(accent)
+                .frame(width: 34, height: 34)
+                .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(copy.title)
+                    .font(.system(size: 11, weight: .black))
+                    .tracking(1.05)
+                    .foregroundStyle(accent)
+                Text(copy.detail)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: SportIdentity(sportId).isNFL ? 7 : 15))
+        .overlay(
+            RoundedRectangle(cornerRadius: SportIdentity(sportId).isNFL ? 7 : 15)
+                .stroke(accent.opacity(0.62), lineWidth: copy.isHardwareEligible ? 1 : 1.5)
+        )
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -2930,13 +3787,182 @@ private struct InviteShareLabel: View {
     }
 }
 
+/// One global visual signal for changing rooms across every sport skin.
+/// This intentionally does not inherit a league accent: users should learn
+/// that electric violet always means "switch league."
+enum LeagueSwitchSignal {
+    static let accent = Color(red: 0.58, green: 0.16, blue: 0.98)
+    static let glow = Color(red: 0.72, green: 0.28, blue: 1.0).opacity(0.58)
+    static let gradient = LinearGradient(
+        colors: [
+            Color(red: 0.72, green: 0.20, blue: 1.0),
+            Color(red: 0.34, green: 0.08, blue: 0.82)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+}
+
+private struct CompactHomeUtilityButton: View {
+    let title: String
+    let icon: String
+    let accent: Color
+    var isLeagueSwitcher = false
+    var playerBadgeCount = 0
+    var commandBadgeCount = 0
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: icon).font(.subheadline.weight(.black))
+            Text(title)
+                .font(.system(size: 10, weight: .black))
+                .tracking(0.65)
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(isLeagueSwitcher ? Color.white : accent)
+        .padding(.horizontal, 13)
+        .frame(maxWidth: .infinity, minHeight: 52)
+        .background(
+            isLeagueSwitcher ? LeagueSwitchSignal.gradient : LinearGradient(colors: [.black.opacity(0.88)], startPoint: .leading, endPoint: .trailing),
+            in: RoundedRectangle(cornerRadius: 12)
+        )
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(isLeagueSwitcher ? Color.white.opacity(0.72) : accent.opacity(0.45), lineWidth: isLeagueSwitcher ? 1.5 : 1))
+        .shadow(color: isLeagueSwitcher ? LeagueSwitchSignal.glow : .clear, radius: 12, y: 3)
+        .overlay(alignment: .topTrailing) {
+            LeagueAttentionBadges(playerCount: playerBadgeCount, commandCount: commandBadgeCount)
+                .offset(x: 7, y: -9)
+        }
+    }
+}
+
+struct LeagueAttentionBadges: View {
+    let playerCount: Int
+    let commandCount: Int
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if commandCount > 0 { badge(commandCount, color: .cyan, icon: "star.fill") }
+            if playerCount > 0 { badge(playerCount, color: .red, icon: nil) }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private func badge(_ count: Int, color: Color, icon: String?) -> some View {
+        HStack(spacing: 3) {
+            if let icon { Image(systemName: icon).font(.system(size: 7, weight: .black)) }
+            Text("\(count)").font(.system(size: 10, weight: .black, design: .rounded)).monospacedDigit()
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 7).frame(minWidth: 24, minHeight: 24)
+        .background(color, in: Capsule())
+        .overlay(Capsule().stroke(.black, lineWidth: 2))
+        .shadow(color: color.opacity(0.55), radius: 5)
+    }
+
+    private var accessibilityText: String {
+        var parts: [String] = []
+        if playerCount > 0 { parts.append("\(playerCount) league\(playerCount == 1 ? "" : "s") need player action") }
+        if commandCount > 0 { parts.append("\(commandCount) league\(commandCount == 1 ? "" : "s") need commissioner action") }
+        return parts.joined(separator: ", ")
+    }
+}
+
+private struct CompactHomeRow: View {
+    let kicker: String
+    let title: String
+    let icon: String
+    let accent: Color
+    var embedded = false
+    var prominent = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10).fill(accent.opacity(0.14))
+                RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.48))
+                Image(systemName: icon).font(.headline.weight(.black)).foregroundStyle(accent)
+            }
+            .frame(width: 44, height: 44)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(kicker.uppercased())
+                    .font(.system(size: 9, weight: .black))
+                    .tracking(1.15)
+                    .foregroundStyle(accent)
+                Text(title)
+                    .font(.system(size: prominent ? 24 : 15, weight: .black))
+                    .fontWidth(prominent ? .condensed : .standard)
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right").font(.caption.weight(.black)).foregroundStyle(accent)
+        }
+        .padding(.horizontal, 14).padding(.vertical, embedded ? 10 : 12)
+        .background(embedded ? Color.clear : Color.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 14))
+        .overlay {
+            if !embedded {
+                RoundedRectangle(cornerRadius: 14).stroke(accent.opacity(0.42))
+            }
+        }
+    }
+}
+
+private struct CompactWeekReadyCard: View {
+    let week: Int
+    let submitted: Int
+    let total: Int
+    let isNFL: Bool
+    let commissioner: Bool
+
+    private var accent: Color { isNFL ? .cyan : .green }
+    private var progress: Double { total > 0 ? min(1, Double(submitted) / Double(total)) : 0 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("THIS WEEK").font(.system(size: 9, weight: .black)).tracking(1.5).foregroundStyle(accent)
+                    Text("Week \(week) is ready").font(.system(size: 27, weight: .black)).fontWidth(.condensed).foregroundStyle(.white)
+                }
+                Spacer()
+                Image(systemName: commissioner ? "person.2.badge.gearshape.fill" : "checkmark.seal.fill")
+                    .font(.title2.weight(.black)).foregroundStyle(accent)
+            }
+            Text("\(submitted) / \(total) SUBMITTED")
+                .font(.caption.weight(.black)).tracking(0.8).foregroundStyle(.white.opacity(0.62))
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.14))
+                    Capsule().fill(accent).frame(width: proxy.size.width * progress)
+                }
+            }
+            .frame(height: 7)
+            HStack {
+                Text(commissioner ? "OPEN ATTENDANCE" : "OPEN PICKS")
+                    .font(.caption.weight(.black)).tracking(1)
+                Spacer()
+                Image(systemName: "arrow.right").font(.caption.weight(.black))
+            }
+            .foregroundStyle(.black)
+            .padding(.horizontal, 14).frame(height: 44)
+            .background(accent, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .padding(16)
+        .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: isNFL ? 9 : 16))
+        .overlay(RoundedRectangle(cornerRadius: isNFL ? 9 : 16).stroke(accent.opacity(0.52)))
+    }
+}
 private struct PatreonSupportCard: View {
     let sportId: String
 
     private var accent: Color {
         switch sportId.lowercased() {
         case "nfl": return .cyan
-        case "cbb": return .orange
+        case "cbb", "ncaam": return .orange
+        case "ncaaw": return Color(red: 0.25, green: 0.92, blue: 0.86)
         default: return .green
         }
     }
@@ -2975,19 +4001,19 @@ private struct ActiveLeagueSwitchCard: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(isNFL ? "ACTIVE FRANCHISE · PRO FOOTBALL" : "ACTIVE FREQUENCY · \(membership.leagues.sportId.uppercased())")
-                    .font(.system(size: 8, weight: .black)).tracking(1.4).foregroundStyle(isNFL ? .cyan : .green)
+                    .font(.system(size: 8, weight: .black)).tracking(1.4).foregroundStyle(.white.opacity(0.78))
                 Text(membership.leagues.name).font(.headline.weight(.black)).foregroundStyle(.white)
                 Text(isNFL ? "CHANGE FRANCHISE OR ENTER THE LOBBY" : "SWITCH LEAGUE OR SPORT")
-                    .font(.system(size: 9, weight: .black)).tracking(1).foregroundStyle(isNFL ? .white.opacity(0.52) : .yellow)
+                    .font(.system(size: 9, weight: .black)).tracking(1).foregroundStyle(.white)
             }
             Spacer()
-            Image(systemName: isNFL ? "football.fill" : "antenna.radiowaves.left.and.right").font(.title2.weight(.black)).foregroundStyle(isNFL ? .white : .green)
-            Image(systemName: "chevron.right").font(.caption.weight(.black)).foregroundStyle(isNFL ? .red : .yellow)
+            Image(systemName: isNFL ? "football.fill" : "antenna.radiowaves.left.and.right").font(.title2.weight(.black)).foregroundStyle(.white)
+            Image(systemName: "chevron.right").font(.caption.weight(.black)).foregroundStyle(.white)
         }
         .padding(15)
-        .background(isNFL ? Color.black.opacity(0.9) : Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: isNFL ? 8 : 18))
-        .overlay(alignment: .leading) { if isNFL { Rectangle().fill(.blue).frame(width: 4).padding(.vertical, 8) } }
-        .overlay(RoundedRectangle(cornerRadius: isNFL ? 8 : 18).stroke(isNFL ? .blue.opacity(0.55) : .green.opacity(0.45)))
+        .background(LeagueSwitchSignal.gradient, in: RoundedRectangle(cornerRadius: isNFL ? 8 : 18))
+        .overlay(RoundedRectangle(cornerRadius: isNFL ? 8 : 18).stroke(.white.opacity(0.72), lineWidth: 1.5))
+        .shadow(color: LeagueSwitchSignal.glow, radius: 14, y: 4)
     }
 }
 
@@ -3101,10 +4127,26 @@ private struct RegularSeasonScorecardView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(selected.uppercased()).font(.subheadline.weight(.black)).lineLimit(1).minimumScaleFactor(0.7)
                 Text("CONF \(pick?.confidence ?? 0)\(pick?.isBestBet == true ? " · BEST BET ×2" : "")").font(.system(size: 8, weight: .black)).tracking(0.7).foregroundStyle(.white.opacity(0.48))
+                certifiedGameLine(game, result: result)
             }
             Spacer()
             Text("+\(base)").font(.title3.weight(.black)).foregroundStyle(hit ? accent : .white.opacity(0.35))
         }.padding(14).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: isNFL ? 6 : 14)).overlay(RoundedRectangle(cornerRadius: isNFL ? 6 : 14).stroke((hit ? accent : Color.red).opacity(0.28)))
+    }
+
+    @ViewBuilder private func certifiedGameLine(_ game: CardGame, result: CertifiedGameResult?) -> some View {
+        let favorite = game.favorite.lowercased() == "away" ? game.awayTeam : game.homeTeam
+        let atsWinner = result?.winner == "away" ? game.awayTeam : result?.winner == "home" ? game.homeTeam : "AWAITING OFFICIAL"
+        let spread = abs(game.spread).formatted(.number.precision(.fractionLength(1)))
+        if let away = result?.awayScore, let home = result?.homeScore {
+            Text("\(game.awayTeam.uppercased()) \(away) · \(game.homeTeam.uppercased()) \(home)")
+                .font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.68)).lineLimit(1).minimumScaleFactor(0.72)
+        }
+        HStack(spacing: 4) {
+            Text("LINE · \(favorite.uppercased()) −\(spread)").foregroundStyle(.white.opacity(0.48))
+            Text("· ATS · \(atsWinner.uppercased())").foregroundStyle(result == nil ? .yellow : accent)
+        }
+        .font(.system(size: 10, weight: .black)).lineLimit(1).minimumScaleFactor(0.68)
     }
 }
 
@@ -3191,6 +4233,7 @@ private struct HomeLivePlayerScorecard: View {
                 Text(selectedTeam.uppercased()).font(.system(size: 11, weight: .black)).lineLimit(1).minimumScaleFactor(0.65)
                 Text("CONF \(selected?.confidence ?? 0)\(selected?.isBestBet == true ? " · BEST BET ×2" : "")")
                     .font(.system(size: 8, weight: .black)).tracking(0.7).foregroundStyle(.white.opacity(0.48))
+                liveGameLine(game, score: value)
             }
             Spacer(minLength: 6)
             VStack(alignment: .trailing, spacing: 3) {
@@ -3201,6 +4244,24 @@ private struct HomeLivePlayerScorecard: View {
             }
         }
         .padding(.horizontal, 15).padding(.vertical, 11)
+    }
+
+    @ViewBuilder private func liveGameLine(_ game: CardGame, score: SyncedFootballScore?) -> some View {
+        let favoriteSide = game.favorite.lowercased() == "away" ? "away" : "home"
+        let favorite = favoriteSide == "away" ? game.awayTeam : game.homeTeam
+        let spread = abs(game.spread).formatted(.number.precision(.fractionLength(1)))
+        if let score {
+            let margin = favoriteSide == "away" ? Double(score.awayScore - score.homeScore) : Double(score.homeScore - score.awayScore)
+            let atsSide = abs(margin - abs(game.spread)) < 0.0001 ? nil : (margin > abs(game.spread) ? favoriteSide : (favoriteSide == "away" ? "home" : "away"))
+            let atsWinner = atsSide == "away" ? game.awayTeam : atsSide == "home" ? game.homeTeam : "AWAITING OFFICIAL"
+            Text("\(game.awayTeam.uppercased()) \(score.awayScore) · \(game.homeTeam.uppercased()) \(score.homeScore)")
+                .font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.68)).lineLimit(1).minimumScaleFactor(0.72)
+            Text("LINE · \(favorite.uppercased()) −\(spread) · ATS · \(atsWinner.uppercased())")
+                .font(.system(size: 10, weight: .black)).foregroundStyle(accent).lineLimit(1).minimumScaleFactor(0.65)
+        } else {
+            Text("LINE · \(favorite.uppercased()) −\(spread) · ATS PENDING")
+                .font(.system(size: 10, weight: .black)).foregroundStyle(.white.opacity(0.52)).lineLimit(1).minimumScaleFactor(0.68)
+        }
     }
 
     private var livePoints: Int {
@@ -3284,6 +4345,25 @@ struct PostseasonScorecardView: View {
                         scoreMetric("\(scorecard.seasonTotalBefore)", "BEFORE")
                         scoreMetric("\(scorecard.seasonTotalAfter)", "AFTER")
                         scoreMetric(rankMovement, "STANDING")
+                    }
+                    if sportId.lowercased() == "cfb", let predicted = scorecard.weeklyPredictedTotal,
+                       let actual = scorecard.weeklyActualTotal, let distance = scorecard.tiebreakDistance {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("CFB WEEKLY TIEBREAK", systemImage: "scope")
+                                .font(.system(size: 10, weight: .black)).tracking(1.8).foregroundStyle(.yellow)
+                            HStack(spacing: 9) {
+                                scoreMetric("\(predicted)", "PREDICTED")
+                                scoreMetric("\(actual)", "ACTUAL")
+                                scoreMetric("\(distance)", "DISTANCE")
+                            }
+                            Text(scorecard.weeklyTiebreakWon == true
+                                 ? "TIE RESOLVED · CLOSEST WEEKLY COMBINED TOTAL"
+                                 : "NO BONUS POINTS · USED ONLY WHEN WEEKLY SCORES TIE")
+                                .font(.system(size: 8, weight: .black)).tracking(1)
+                                .foregroundStyle(scorecard.weeklyTiebreakWon == true ? .green : .white.opacity(0.55))
+                        }
+                        .padding(14).background(.yellow.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.yellow.opacity(0.35)))
                     }
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.seal.fill")
@@ -3405,12 +4485,11 @@ private struct Parallelogram: Shape {
 enum LeagueInvitation {
     static let appStoreURL = URL(string: "https://apps.apple.com/app/id6802751064")!
 
-    static func message(leagueName: String, sportId: String, code: String) -> String {
+    static func message(leagueName: String, sportId: String, code: String, invitationURL: URL) -> String {
         """
         You’re invited to \(leagueName) on War Room Pick’Em.
 
-        Download the app: \(appStoreURL.absoluteString)
-        Open War Room Pick’Em → Enter Lobby → Enter an Invite Code
+        Open this invitation: \(invitationURL.absoluteString)
         Invite code: \(code.uppercased())
 
         Desk: \(sportId.uppercased())
@@ -3437,20 +4516,17 @@ private struct CommissionerCommandCenterView: View {
                     commandHeader
                     weeklyStatus
                     primaryAction
-                    ShareLink(
-                        item: LeagueInvitation.appStoreURL,
-                        subject: Text("Join \(membership.leagues.name) on War Room Pick’Em"),
-                        message: Text(LeagueInvitation.message(
-                            leagueName: membership.leagues.name,
-                            sportId: membership.leagues.sportId,
-                            code: membership.leagues.code
-                        ))
+                    LeagueInviteShareButton(
+                        leagueId: membership.leagueId,
+                        leagueName: membership.leagues.name,
+                        sportId: membership.leagues.sportId,
+                        code: membership.leagues.code
                     ) {
                         HStack(spacing: 12) {
                             Image(systemName: "square.and.arrow.up.fill").font(.title2.weight(.black))
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("SHARE LEAGUE INVITATION").font(.headline.weight(.black))
-                                Text("APP STORE DOWNLOAD · INVITE CODE \(membership.leagues.code.uppercased())")
+                                Text("DIRECT ROOM LINK · INVITE CODE \(membership.leagues.code.uppercased())")
                                     .font(.system(size: 8, weight: .black)).tracking(0.6)
                             }
                             Spacer()
@@ -3470,8 +4546,12 @@ private struct CommissionerCommandCenterView: View {
                     controlDoor(title: "WHO’S IN", detail: "\(submittedCount) OF \(standings.count) CARDS ON FILE", icon: "person.2.fill", color: allSubmitted ? .green : .yellow) {
                         SubmissionStatusView(membership: membership, standings: standings, submittedUserIds: submittedUserIds)
                     }
-                    controlDoor(title: "CARD & ODDS DESK", detail: "VIEW THE PUBLISHED SLATE OR PREPARE THE NEXT ONE", icon: "rectangle.and.pencil.and.ellipsis", color: .green) {
-                        CommissionerCardBuilderView(membership: membership)
+                    if SeasonCardBuildGate.allowsBuild(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek) {
+                        controlDoor(title: "CARD & ODDS DESK", detail: "VIEW THE PUBLISHED SLATE OR PREPARE THE NEXT ONE", icon: "rectangle.and.pencil.and.ellipsis", color: .green) {
+                            CommissionerCardBuilderView(membership: membership)
+                        }
+                    } else {
+                        PreseasonBuildLockCard(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek, compact: true)
                     }
                     controlDoor(title: "OFFICIAL TRANSMISSION", detail: "ANNOUNCE DEADLINES, THREATS, AND OTHER LEADERSHIP", icon: "megaphone.fill", color: .orange) {
                         AnnouncementsView(initialTitle: "Week \(week) orders", initialBody: "Week \(week) is live. Make your picks before first kickoff—future you has enough problems.")
@@ -3791,7 +4871,7 @@ struct CommissionerScoreWeekView: View {
         if !silent { scoreSyncing = true; error = nil }
         defer { if !silent { scoreSyncing = false } }
         do {
-            let feed = try await SupabaseAPI.footballScores(token: token, leagueId: membership.leagueId, sportId: membership.leagues.sportId)
+            let feed = try await SupabaseAPI.footballScores(token: token, leagueId: membership.leagueId, sportId: membership.leagues.sportId, weekNumber: card.weekNumber)
             var matched = 0
             var finals = 0
             for game in card.cardGames {
@@ -3836,7 +4916,7 @@ struct CommissionerScoreWeekView: View {
     }
 }
 
-private func normalizedFootballTeam(_ value: String) -> String {
+func normalizedFootballTeam(_ value: String) -> String {
     value.lowercased().unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character(String($0)) : " " }
         .reduce(into: "") { $0.append($1) }
         .split(separator: " ").joined(separator: " ")
@@ -3846,6 +4926,30 @@ struct SyncedFootballScore {
     let homeScore: Int
     let awayScore: Int
     let completed: Bool
+    let scoreAvailable: Bool
+
+    init(homeScore: Int, awayScore: Int, completed: Bool, scoreAvailable: Bool = true) {
+        self.homeScore = homeScore
+        self.awayScore = awayScore
+        self.completed = completed
+        self.scoreAvailable = scoreAvailable
+    }
+}
+
+func syncedFootballScore(event: FootballScoreEvent, now: Date = Date()) -> SyncedFootballScore? {
+    let home = event.scores
+        .first(where: { normalizedFootballTeam($0.name) == normalizedFootballTeam(event.homeTeam) })
+        .flatMap { Int($0.score) }
+    let away = event.scores
+        .first(where: { normalizedFootballTeam($0.name) == normalizedFootballTeam(event.awayTeam) })
+        .flatMap { Int($0.score) }
+
+    if let home, let away {
+        return SyncedFootballScore(homeScore: home, awayScore: away, completed: event.completed)
+    }
+
+    guard let start = event.commenceTime.flatMap(footballKickoffDate), start <= now else { return nil }
+    return SyncedFootballScore(homeScore: 0, awayScore: 0, completed: false, scoreAvailable: false)
 }
 
 extension View {
@@ -3970,38 +5074,48 @@ private struct ChampionshipTrophyPickerView: View {
     @State private var pendingTrophy: TrophyDesign?
     @State private var saving = false
     @State private var errorMessage: String?
+    private var identity: SportIdentity { SportIdentity(membership.leagues.sportId) }
+    private var accent: Color { identity.isFieldhouse ? identity.accent : (identity.isNFL ? .cyan : .yellow) }
+    private var cardRadius: CGFloat { identity.isNFL ? 7 : (identity.isFieldhouse ? 14 : 20) }
 
     private var designs: [TrophyDesign] {
-        if membership.leagues.sportId.lowercased() == "nfl" {
-            return [
-                TrophyDesign(id: "nfl_sunday_scepter", name: "Sunday Scepter", image: "NflSundayScepterArtifact", line: "Eighteen Sundays of evidence, forged into one merciless signal."),
-                TrophyDesign(id: "nfl_gridiron_crown", name: "Gridiron Crown", image: "NflGridironCrownArtifact", line: "Goalposts bent into a crown for the room’s final authority."),
-                TrophyDesign(id: "nfl_fourth_down_forge", name: "Fourth-Down Forge", image: "NflFourthDownForgeArtifact", line: "Four pillars. One suspended season. No safe decision."),
-                TrophyDesign(id: "nfl_two_minute_monument", name: "Two-Minute Monument", image: "NflTwoMinuteMonumentArtifact", line: "For the champion who stayed dangerous after every warning light."),
-                TrophyDesign(id: "nfl_iron_end_zone", name: "Iron End Zone", image: "NflIronEndZoneArtifact", line: "The final territory, defended all season and claimed once."),
-                TrophyDesign(id: "nfl_final_whistle", name: "The Final Whistle", image: "NflFinalWhistleArtifact", line: "When this sounds, the arguments become permanent records."),
-            ]
+        var sportDesigns = championshipTrophyDesigns(for: membership.leagues.sportId)
+        if membership.leagues.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "all jokes aside" {
+            sportDesigns.insert(allJokesAsideTrophyDesign, at: 0)
         }
-        return [
-            TrophyDesign(id: "command_cup", name: "The Command Cup", image: "ChampionshipArtifact", line: "Traditional authority. Excessive brass. Zero civilian oversight."),
-            TrophyDesign(id: "golden_gut", name: "The Golden Gut", image: "GoldenGutArtifact", line: "For the champion whose instincts survived contact with evidence."),
-            TrophyDesign(id: "the_receipt", name: "The Receipt", image: "TheReceiptArtifact", line: "Every correct call, preserved forever and displayed without mercy."),
-            TrophyDesign(id: "insufferable_crown", name: "Crown of Insufferability", image: "InsufferableCrownArtifact", line: "Victory was not enough. Now everyone must hear about it."),
-            TrophyDesign(id: "brass_football", name: "Big Brass Football", image: "BigBrassFootballArtifact", line: "Subtle as a marching band in a courthouse."),
-            TrophyDesign(id: "last_one_standing", name: "Last One Standing", image: "LastOneStandingArtifact", line: "One survivor. Many ruined Saturdays. Beautiful work."),
-        ]
+        guard let sealedId = membership.leagues.championshipTrophyId,
+              !sportDesigns.contains(where: { $0.id == sealedId }),
+              let sealedDesign = championshipTrophyDesign(id: sealedId, sportId: membership.leagues.sportId)
+        else { return sportDesigns }
+        return [sealedDesign] + sportDesigns
+    }
+
+    private var heroDesign: TrophyDesign {
+        pendingTrophy ?? designs.first(where: { $0.id == selectedId }) ?? designs[0]
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            LinearGradient(colors: membership.leagues.sportId.lowercased() == "nfl" ? [.blue.opacity(0.22), .black, .red.opacity(0.16)] : [.yellow.opacity(0.13), .black, .red.opacity(0.08)], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+            if identity.isFieldhouse {
+                FieldhouseBackdrop(leagueOverride: identity.isNCAAW ? .ncaaw : .ncaam).ignoresSafeArea()
+            } else {
+                LinearGradient(colors: identity.isNFL ? [.blue.opacity(0.22), .black, .red.opacity(0.16)] : [.yellow.opacity(0.13), .black, .red.opacity(0.08)], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text(membership.leagues.sportId.lowercased() == "nfl" ? "PRO FOOTBALL · CHAMPIONSHIP HARDWARE" : "COMMISSIONER HARDWARE VAULT").font(.caption2.weight(.black)).tracking(2).foregroundStyle(membership.leagues.sportId.lowercased() == "nfl" ? .cyan : .yellow)
-                    Text(selectedId == nil ? (membership.leagues.sportId.lowercased() == "nfl" ? "CHOOSE THE FINAL ARTIFACT" : "CHOOSE THE THRONE") : "THE VAULT IS SEALED").font(.system(size: 34, weight: .black)).fontWidth(.condensed)
+                    Text(vaultKicker).font(.caption2.weight(.black)).tracking(2).foregroundStyle(accent)
+                    Text(selectedId == nil ? selectionTitle : "THE VAULT IS SEALED").font(.system(size: 34, weight: .black)).fontWidth(.condensed)
                     Text(selectedId == nil ? "One design becomes this season’s permanent championship identity. Pick like people will complain about it—because they will." : "This season’s artifact is locked. Future champions inherit the exact hardware selected here.")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(.white.opacity(0.58))
+
+                    VStack(spacing: 10) {
+                        Image(heroDesign.image).resizable().scaledToFit().frame(maxWidth: .infinity).frame(height: 270)
+                        Text(heroDesign.name.uppercased()).font(.title2.weight(.black)).multilineTextAlignment(.center)
+                        Text(heroDesign.line).font(.subheadline.weight(.semibold)).foregroundStyle(.white.opacity(0.58)).multilineTextAlignment(.center)
+                    }
+                    .padding(16).background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: cardRadius))
+                    .overlay(RoundedRectangle(cornerRadius: cardRadius).stroke(accent.opacity(0.55), lineWidth: 2))
 
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 11), GridItem(.flexible(), spacing: 11)], spacing: 11) {
                         ForEach(designs) { design in
@@ -4016,11 +5130,11 @@ private struct ChampionshipTrophyPickerView: View {
                                     }.padding(.horizontal, 8).padding(.bottom, 10)
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 255, alignment: .top)
-                                .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: membership.leagues.sportId.lowercased() == "nfl" ? 7 : 18))
-                                .overlay(RoundedRectangle(cornerRadius: membership.leagues.sportId.lowercased() == "nfl" ? 7 : 18).stroke(selectedId == design.id ? (membership.leagues.sportId.lowercased() == "nfl" ? .cyan : .green) : (membership.leagues.sportId.lowercased() == "nfl" ? .blue.opacity(0.55) : .yellow.opacity(0.30)), lineWidth: selectedId == design.id ? 3 : 1))
+                                .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: cardRadius))
+                                .overlay(RoundedRectangle(cornerRadius: cardRadius).stroke(selectedId == design.id ? accent : accent.opacity(0.30), lineWidth: selectedId == design.id ? 3 : 1))
                                 .overlay(alignment: .topTrailing) {
                                     if selectedId == design.id {
-                                        Text("SELECTED").font(.system(size: 7, weight: .black)).tracking(1).foregroundStyle(membership.leagues.sportId.lowercased() == "nfl" ? .white : .black).padding(.horizontal, 8).padding(.vertical, 5).background(membership.leagues.sportId.lowercased() == "nfl" ? Color.blue : Color.green, in: Capsule()).padding(8)
+                                        Text("SELECTED").font(.system(size: 7, weight: .black)).tracking(1).foregroundStyle(identity.isNFL ? .white : .black).padding(.horizontal, 8).padding(.vertical, 5).background(identity.isNFL ? Color.blue : accent, in: Capsule()).padding(8)
                                     }
                                 }
                             }
@@ -4047,6 +5161,18 @@ private struct ChampionshipTrophyPickerView: View {
         }
     }
 
+    private var vaultKicker: String {
+        if identity.isNFL { return "PRO FOOTBALL · CHAMPIONSHIP HARDWARE" }
+        if identity.isFieldhouse { return "FIELDHOUSE · \(identity.isNCAAW ? "NCAAW" : "NCAAM") HARDWARE" }
+        return "COMMISSIONER HARDWARE VAULT"
+    }
+
+    private var selectionTitle: String {
+        if identity.isNFL { return "CHOOSE THE FINAL ARTIFACT" }
+        if identity.isFieldhouse { return "CHOOSE THE FINAL NET" }
+        return "CHOOSE THE THRONE"
+    }
+
     private func save(_ trophy: TrophyDesign) async {
         guard let token = auth.token else { return }
         saving = true
@@ -4065,6 +5191,102 @@ private struct TrophyDesign: Identifiable {
     let name: String
     let image: String
     let line: String
+}
+
+private let allJokesAsideTrophyDesign = TrophyDesign(
+    id: "all_jokes_aside",
+    name: "All Jokes Aside",
+    image: "AllJokesAsideTrophyArtifact",
+    line: "Four arms, two beers, one football, and absolutely no adult supervision."
+)
+
+private func championshipTrophyDesigns(for sportId: String) -> [TrophyDesign] {
+    let identity = SportIdentity(sportId)
+    if identity.isNFL {
+        return [
+            TrophyDesign(id: "nfl_sunday_scepter", name: "Sunday Scepter", image: "NflSundayScepterArtifact", line: "Eighteen Sundays of evidence, forged into one merciless signal."),
+            TrophyDesign(id: "nfl_gridiron_crown", name: "Gridiron Crown", image: "NflGridironCrownArtifact", line: "Goalposts bent into a crown for the room’s final authority."),
+            TrophyDesign(id: "nfl_fourth_down_forge", name: "Fourth-Down Forge", image: "NflFourthDownForgeArtifact", line: "Four pillars. One suspended season. No safe decision."),
+            TrophyDesign(id: "nfl_two_minute_monument", name: "Two-Minute Monument", image: "NflTwoMinuteMonumentArtifact", line: "For the champion who stayed dangerous after every warning light."),
+            TrophyDesign(id: "nfl_iron_end_zone", name: "Iron End Zone", image: "NflIronEndZoneArtifact", line: "The final territory, defended all season and claimed once."),
+            TrophyDesign(id: "nfl_final_whistle", name: "The Final Whistle", image: "NflFinalWhistleArtifact", line: "When this sounds, the arguments become permanent records."),
+        ]
+    }
+    if identity.isFieldhouse {
+        let league: FieldhouseLeague = identity.isNCAAW ? .ncaaw : .ncaam
+        return FieldhouseTrophyCatalog.options(for: league).map {
+            TrophyDesign(id: $0.id, name: $0.name, image: $0.asset, line: $0.detail)
+        }
+    }
+    return [
+        TrophyDesign(id: "command_cup", name: "The Command Cup", image: "ChampionshipArtifact", line: "Traditional authority. Excessive brass. Zero civilian oversight."),
+        TrophyDesign(id: "golden_gut", name: "The Golden Gut", image: "GoldenGutArtifact", line: "For the champion whose instincts survived contact with evidence."),
+        TrophyDesign(id: "the_receipt", name: "The Receipt", image: "TheReceiptArtifact", line: "Every correct call, preserved forever and displayed without mercy."),
+        TrophyDesign(id: "insufferable_crown", name: "Crown of Insufferability", image: "InsufferableCrownArtifact", line: "Victory was not enough. Now everyone must hear about it."),
+        TrophyDesign(id: "brass_football", name: "Big Brass Football", image: "BigBrassFootballArtifact", line: "Subtle as a marching band in a courthouse."),
+        TrophyDesign(id: "last_one_standing", name: "Last One Standing", image: "LastOneStandingArtifact", line: "One survivor. Many ruined Saturdays. Beautiful work."),
+    ]
+}
+
+private func championshipTrophyDesign(id: String, sportId: String) -> TrophyDesign? {
+    if id == allJokesAsideTrophyDesign.id { return allJokesAsideTrophyDesign }
+    if let sportDesign = championshipTrophyDesigns(for: sportId).first(where: { $0.id == id }) {
+        return sportDesign
+    }
+    // Existing rooms keep the exact hardware they originally sealed, even if
+    // that trophy predates the sport-specific catalog.
+    return championshipTrophyDesigns(for: "cfb").first(where: { $0.id == id })
+}
+
+private struct ChampionshipHardwareCard: View {
+    let trophyId: String?
+    let sportId: String
+    private var identity: SportIdentity { SportIdentity(sportId) }
+    private var trophy: TrophyDesign? {
+        guard let trophyId else { return nil }
+        return championshipTrophyDesign(id: trophyId, sportId: sportId)
+    }
+
+    var body: some View {
+        HStack(spacing: 16) {
+            if let trophy {
+                Image(trophy.image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 112, height: 128)
+                    .shadow(color: identity.accent.opacity(0.55), radius: 18)
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("THE HARDWARE")
+                        .font(.system(size: 9, weight: .black)).tracking(2)
+                        .foregroundStyle(identity.accent)
+                    Text(trophy.name.uppercased())
+                        .font(.title3.weight(.black)).fontWidth(.condensed)
+                    Text("This is what the room is chasing.")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.58))
+                }
+            } else {
+                Image(systemName: "trophy.fill")
+                    .font(.system(size: 42, weight: .black))
+                    .foregroundStyle(.white.opacity(0.17))
+                    .frame(width: 82, height: 96)
+                    .overlay(Image(systemName: "slash").font(.system(size: 54, weight: .bold)).foregroundStyle(identity.accent.opacity(0.8)))
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("NO TROPHY SELECTED")
+                        .font(.system(size: 9, weight: .black)).tracking(1.7)
+                        .foregroundStyle(identity.accent)
+                    Text("Your commissioner is apparently waiting for the trophy to choose itself.")
+                        .font(.headline.weight(.black)).fontWidth(.condensed)
+                    Text("Commissioner: visit Room Operations to select the hardware.")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.50))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 18))
+        .overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 18).stroke(identity.accent.opacity(0.42), lineWidth: 1.5))
+        .accessibilityElement(children: .combine)
+    }
 }
 
 private struct HomeMetric: View {
@@ -4127,7 +5349,7 @@ private struct HomeCommandHeader: View {
         .padding(18)
         .background {
             ZStack(alignment: .trailing) {
-                LinearGradient(colors: [.black.opacity(0.76), Color(red: 0.02, green: 0.16, blue: 0.07).opacity(0.60)], startPoint: .leading, endPoint: .trailing)
+                LinearGradient(colors: [.black.opacity(0.52), Color(red: 0.02, green: 0.16, blue: 0.07).opacity(0.36)], startPoint: .leading, endPoint: .trailing)
                 Text("WR").font(.system(size: 90, weight: .black)).fontWidth(.condensed).foregroundStyle(.white.opacity(0.025)).offset(x: 8)
             }
             .clipShape(UnevenRoundedRectangle(topLeadingRadius: 5, bottomLeadingRadius: 24, bottomTrailingRadius: 5, topTrailingRadius: 24))
@@ -4305,6 +5527,29 @@ private func footballWeekDateRangeLabel(sportId: String, week: Int) -> String {
     return "\(monthDay.string(from: start).uppercased())–\(endFormat.string(from: end).uppercased())"
 }
 
+private func footballWeekMissionKickoff(sportId: String, week: Int) -> Date? {
+    let isNFL = sportId.lowercased() == "nfl"
+    guard (isNFL ? 1...22 : 0...18).contains(week) else { return nil }
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/New_York")!
+
+    let regularSeasonStart: DateComponents
+    let weekOffset: Int
+    if isNFL {
+        regularSeasonStart = DateComponents(year: 2026, month: 9, day: 10, hour: 20, minute: 15)
+        weekOffset = max(0, week - 1)
+    } else if week == 0 {
+        regularSeasonStart = DateComponents(year: 2026, month: 8, day: 27, hour: 19)
+        weekOffset = 0
+    } else {
+        regularSeasonStart = DateComponents(year: 2026, month: 9, day: 3, hour: 19)
+        weekOffset = max(0, week - 1)
+    }
+    guard let opening = calendar.date(from: regularSeasonStart) else { return nil }
+    return calendar.date(byAdding: .day, value: weekOffset * 7, to: opening)
+}
+
 func footballKickoffDate(_ value: String?) -> Date? {
     guard let value else { return nil }
     let formatter = ISO8601DateFormatter()
@@ -4316,6 +5561,18 @@ func footballKickoffDate(_ value: String?) -> Date? {
         postgresValue += ":00"
     }
     return formatter.date(from: postgresValue)
+}
+
+func footballKickoffLabel(
+    _ value: String?,
+    timeZone: TimeZone = .autoupdatingCurrent
+) -> String? {
+    guard let date = footballKickoffDate(value) else { return nil }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = timeZone
+    formatter.dateFormat = "EEE, MMM d · h:mm a z"
+    return formatter.string(from: date).uppercased()
 }
 
 func boardGameIsDeclassified(startTime: String?, at date: Date, weekScored: Bool) -> Bool {
@@ -4652,12 +5909,38 @@ private struct CommissionerGameDraft: Identifiable {
 
 private struct AutomaticPropPreset: Identifiable {
     let id: String
-    let label: String
-    let question: String
-    let yes: String
-    let no: String
+    var label: String
+    var question: String
+    var yes: String
+    var no: String
     var sport: String? = nil
     var week: Int? = nil
+}
+
+private extension AutomaticPropPreset {
+    func sized(_ size: Int) -> AutomaticPropPreset {
+        var copy = AutomaticPropPreset(id: id, label: AutomaticPropCopyPolicy.resolved(label, cardSize: size, sportId: ""),
+            question: AutomaticPropCopyPolicy.resolved(question, cardSize: size, sportId: ""),
+            yes: AutomaticPropCopyPolicy.resolved(yes, cardSize: size, sportId: ""),
+            no: AutomaticPropCopyPolicy.resolved(no, cardSize: size, sportId: ""), sport: sport, week: week)
+        let baseline = ["close7", "close3", "fav3"].contains(id) ? 3 : 2
+        let count = AutomaticPropCopyPolicy.count(baseline, cardSize: size)
+        let predicate: String
+        switch id {
+        case "close7": predicate = "games be decided by 7 or fewer points"
+        case "close3": predicate = "games be decided by 3 or fewer points"
+        case "fav3": predicate = "favorites cover"
+        case "cfbhomedogs": predicate = "home underdogs win straight up"
+        case "hateweekdogs": predicate = "rivalry underdogs win outright during Hate Week"
+        case "nfldogs": predicate = "underdogs win straight up"
+        default: return copy
+        }
+        copy.question = "On this \(size)-game card, will at least \(count) \(predicate)?"
+        copy.label = "\(count)+ of \(size): \(predicate)"
+        copy.yes = "Yes — at least \(count)"
+        copy.no = "No — \(count - 1) or fewer"
+        return copy
+    }
 }
 
 private let automaticFootballProps: [AutomaticPropPreset] = [
@@ -4704,7 +5987,8 @@ struct CommissionerCardBuilderView: View {
     @Environment(\.dismiss) private var dismiss
     let membership: LeagueMembership
     @State private var step = 1
-    @State private var games = (0..<5).map { _ in CommissionerGameDraft() }
+    @State private var cardSize = 30
+    @State private var games = (0..<30).map { _ in CommissionerGameDraft() }
     @State private var propQuestion = ""
     @State private var propA = ""
     @State private var propB = ""
@@ -4717,21 +6001,46 @@ struct CommissionerCardBuilderView: View {
     @State private var roomFavoriteTeamIds: [String] = []
     @State private var oddsNotice: String?
     @State private var errorMessage: String?
+    @State private var operationalWeek: Int
+    @State private var lockedCardSize: Int?
+    @State private var manualNFL = false
+    @State private var manualSource = ""
+    @State private var manualVerified = false
+    @State private var manualWindow: DateInterval?
+    @State private var loadingManualWindow = false
+    @State private var preparingWeek = true
+    init(membership: LeagueMembership) {
+        self.membership = membership
+        let initialSize = 30
+        _cardSize = State(initialValue: initialSize)
+        _games = State(initialValue: (0..<initialSize).map { _ in CommissionerGameDraft() })
+        _operationalWeek = State(initialValue: membership.leagues.currentWeek)
+    }
     private var identity: SportIdentity { SportIdentity(membership.leagues.sportId) }
     private var deskAccent: Color { identity.isNFL ? .cyan : .green }
+    private var seasonBuildIsOpen: Bool {
+        SeasonCardBuildGate.allowsBuild(
+            sportId: membership.leagues.sportId,
+            week: operationalWeek
+        )
+    }
 
     private var isRivalryWeek: Bool {
-        membership.leagues.sportId.lowercased() == "cfb" && membership.leagues.currentWeek == 13
+        membership.leagues.sportId.lowercased() == "cfb" && operationalWeek == 13
     }
 
     var body: some View {
         Form {
             Section {
                 Label("COMMISSIONER MODE", systemImage: "hammer.fill").font(.caption.weight(.black)).foregroundStyle(.red)
-                Text("Build \(membership.leagues.sportId.uppercased()) Week \(membership.leagues.currentWeek)").font(.title2.weight(.black))
-                Label(footballWeekDateRangeLabel(sportId: membership.leagues.sportId, week: membership.leagues.currentWeek), systemImage: "calendar")
+                Text("Build \(membership.leagues.sportId.uppercased()) Week \(operationalWeek)").font(.title2.weight(.black))
+                Label(footballWeekDateRangeLabel(sportId: membership.leagues.sportId, week: operationalWeek), systemImage: "calendar")
                     .font(.subheadline.weight(.bold)).foregroundStyle(deskAccent)
                 Text("Four steps. One decision at a time.").foregroundStyle(.secondary)
+                if !identity.isNFL {
+                    Label("PULL THE BOARD · KEEP THE BEST 5–30 GAMES", systemImage: "rectangle.stack.badge.plus")
+                        .font(.caption.weight(.black)).foregroundStyle(.green)
+                }
                 if isRivalryWeek {
                     Label("RIVALRY WEEK CONTROL · ONLY THE GRUDGES GET THE RED LIGHT", systemImage: "flame.fill")
                         .font(.caption.weight(.black)).foregroundStyle(.red)
@@ -4746,7 +6055,16 @@ struct CommissionerCardBuilderView: View {
                     }
                 }
             }
-            if step == 1 { Section("Odds desk") {
+            if !seasonBuildIsOpen {
+                Section {
+                    Label("WEEK \(operationalWeek) LOCK", systemImage: "lock.fill")
+                        .font(.headline.weight(.black)).foregroundStyle(.red)
+                    Text(SeasonCardBuildGate.lockedMessage(sportId: membership.leagues.sportId, week: operationalWeek))
+                        .font(.subheadline.weight(.semibold))
+                    Text("The paid odds feed is disabled until then. Nobody can burn provider credits by opening this desk early.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if step == 1 { Section("Odds desk") {
                 HStack {
                     Label("THE ODDS API", systemImage: "network")
                     Spacer()
@@ -4764,7 +6082,13 @@ struct CommissionerCardBuilderView: View {
                         Spacer()
                     }
                 }
-                .buttonStyle(.borderedProminent).tint(identity.isNFL ? .blue : .green).disabled(pullingOdds)
+                .buttonStyle(.borderedProminent).tint(identity.isNFL ? .blue : .green).disabled(pullingOdds || preparingWeek)
+                if identity.isNFL {
+                    Button("BUILD WITH MANUAL LINES") { Task { await openManualNFL() } }
+                        .disabled(pullingOdds || loadingManualWindow || preparingWeek)
+                    Text("Choose 5–30 NFL games and enter lines from a source you verified. Check the matchups and kickoff times against the official schedule.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let oddsNotice { Text(oddsNotice).font(.footnote).foregroundStyle(deskAccent) }
                 if !availableOdds.isEmpty {
                     Button("CONTINUE · \(availableOdds.count) GAMES") { step = 2 }
@@ -4773,7 +6097,17 @@ struct CommissionerCardBuilderView: View {
             }
             }
             if step == 2 && !availableOdds.isEmpty {
-                Section("Choose five · \(selectedOddsIds.count)/5") {
+                Section(identity.isNFL ? "Choose 5–30 · \(selectedOddsIds.count)/30" : "Choose 5–30 · \(selectedOddsIds.count)/30") {
+                    if !identity.isNFL {
+                        HStack(spacing: 14) {
+                            Label("TOP 10", systemImage: "star.fill").foregroundStyle(.yellow)
+                            Label("11–25", systemImage: "number.circle.fill").foregroundStyle(.orange)
+                            Label("ROOM FAVORITE", systemImage: "heart.fill").foregroundStyle(.blue)
+                        }
+                        .font(.caption2.weight(.black))
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Rank colors: Top 10 gold, ranks 11 through 25 orange, room favorites blue")
+                    }
                     ForEach(availableOdds) { odds in
                         let rivalry = RivalryMatchupCatalog.match(away: odds.awayTeam, home: odds.homeTeam)
                         Button {
@@ -4783,8 +6117,12 @@ struct CommissionerCardBuilderView: View {
                                 Image(systemName: selectedOddsIds.contains(odds.id) ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(selectedOddsIds.contains(odds.id) ? deskAccent : .secondary)
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("\(rank(odds.awayTeam, odds.awayRank)) at \(rank(odds.homeTeam, odds.homeRank))")
-                                        .fontWeight(.semibold).foregroundStyle(favoriteCount(for: odds) > 0 ? Color.blue : Color.primary)
+                                    HStack(spacing: 5) {
+                                        rankedOddsTeam(odds.awayTeam, rank: odds.awayRank)
+                                        Text("at").foregroundStyle(.secondary)
+                                        rankedOddsTeam(odds.homeTeam, rank: odds.homeRank)
+                                    }
+                                    .fontWeight(.semibold)
                                     Text(oddsLine(odds)).font(.caption).foregroundStyle(.secondary)
                                     if let rivalry, isRivalryWeek {
                                         Label("\(rivalry.glyph) \(rivalry.name.uppercased()) · CERTIFIED GRUDGE", systemImage: "flame.fill")
@@ -4803,19 +6141,50 @@ struct CommissionerCardBuilderView: View {
                             .overlay(RoundedRectangle(cornerRadius: 12).stroke(rivalry != nil && isRivalryWeek ? Color.red.opacity(0.75) : Color.clear, lineWidth: 2))
                         }
                         .foregroundStyle(.primary)
-                        .disabled(!selectedOddsIds.contains(odds.id) && selectedOddsIds.count >= 5)
+                        .disabled(!selectedOddsIds.contains(odds.id) && selectedOddsIds.count >= selectionMaximum)
                     }
                     HStack {
                         Button("BACK") { step = 1 }
                         Spacer()
-                        Button("NEXT · PROP") { prepareProp(); step = 3 }.fontWeight(.black).disabled(selectedOddsIds.count != 5)
+                        Button(identity.isNFL ? "PROP QUESTION" : "PROP QUESTION · USE \(selectedOddsIds.count)") { lockSelectionAndOpenProp() }
+                            .fontWeight(.black).disabled(!selectionCountIsValid)
                     }
                 }
             }
-            if step == 2 && availableOdds.isEmpty { ForEach($games) { $game in
+            if step == 2 && availableOdds.isEmpty {
+                if manualNFL {
+                    Section("Manual lines · Week \(operationalWeek)") {
+                        Stepper("\(games.count) games", onIncrement: {
+                            guard games.count < 30 else { return }
+                            var game = CommissionerGameDraft()
+                            if let window = manualWindow { game.kickoff = max(window.start, Date().addingTimeInterval(3600)) }
+                            games.append(game)
+                            cardSize = games.count
+                        }, onDecrement: {
+                            guard games.count > 5 else { return }
+                            games.removeLast()
+                            cardSize = games.count
+                        })
+                        TextField("Odds source (for example, DraftKings)", text: $manualSource)
+                        Text("Enter the positive half-point spread, then select the favorite. Verify each matchup and kickoff with the official NFL schedule.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                ForEach($games) { $game in
                 Section("Game \((games.firstIndex(where: { $0.id == game.id }) ?? 0) + 1)") {
-                    TextField("Away team", text: $game.away).textInputAutocapitalization(.words)
-                    TextField("Home team", text: $game.home).textInputAutocapitalization(.words)
+                    if manualNFL {
+                        Picker("Away team", selection: $game.away) {
+                            Text("Choose team").tag("")
+                            ForEach(FootballTeamCatalog.teams(for: "nfl")) { Text($0.name).tag($0.name) }
+                        }
+                        Picker("Home team", selection: $game.home) {
+                            Text("Choose team").tag("")
+                            ForEach(FootballTeamCatalog.teams(for: "nfl")) { Text($0.name).tag($0.name) }
+                        }
+                    } else {
+                        TextField("Away team", text: $game.away).textInputAutocapitalization(.words)
+                        TextField("Home team", text: $game.home).textInputAutocapitalization(.words)
+                    }
                     TextField("Spread (half-points only, example: 7.5)", text: $game.spread).keyboardType(.decimalPad)
                     if let spread = Double(game.spread), !isNoPushSpread(spread) {
                         Label("Use a half-point line so every game has a winner.", systemImage: "exclamationmark.triangle.fill")
@@ -4831,10 +6200,27 @@ struct CommissionerCardBuilderView: View {
                                 .font(.caption.weight(.black)).foregroundStyle(.red)
                         }.tint(.red)
                     }
-                    DatePicker("Kickoff", selection: $game.kickoff, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                    if manualNFL, let window = manualWindow, window.end > max(window.start, Date()) {
+                        DatePicker("Kickoff", selection: $game.kickoff, in: max(window.start, Date())...window.end.addingTimeInterval(-0.001), displayedComponents: [.date, .hourAndMinute])
+                    } else {
+                        DatePicker("Kickoff", selection: $game.kickoff, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                    }
                 }
             }
-            Section { Button("BACK") { step = 1 } }
+            Section {
+                if manualNFL {
+                    Toggle("I verified these matchups, kickoff times, and lines", isOn: $manualVerified)
+                    if let issue = manualIssue { Text(issue).font(.footnote).foregroundStyle(.red) }
+                    Button("PROP QUESTION") {
+                        guard manualIssue == nil else { return }
+                        lockedCardSize = games.count
+                        cardSize = games.count
+                        prepareProp()
+                        step = 3
+                    }.disabled(manualIssue != nil)
+                }
+                Button("BACK") { step = 1 }
+            }
             }
             if step == 3 { Section("Automatic weekly prop") {
                 Label("AUTOMATED SCORING READY", systemImage: "checkmark.seal.fill")
@@ -4854,22 +6240,27 @@ struct CommissionerCardBuilderView: View {
                     Text("3 POINTS · AUTO-SCORED").font(.caption2.weight(.black)).foregroundStyle(deskAccent)
                 }
                 HStack {
-                    Button("BACK") { step = 2 }
+                    Button("BACK") { reopenSelection() }
                     Spacer()
                     Button("PREVIEW") { step = 4 }.fontWeight(.black).disabled(!propIsComplete)
                 }
             }
             }
-            if step == 4 { Section("Week \(membership.leagues.currentWeek) preview") {
+            if step == 4 { Section("Week \(operationalWeek) preview") {
                 if let firstKickoff = games.map(\.kickoff).min() {
-                    KickoffCountdownView(kickoff: firstKickoff, sportId: membership.leagues.sportId, week: membership.leagues.currentWeek)
+                    KickoffCountdownView(kickoff: firstKickoff, sportId: membership.leagues.sportId, week: operationalWeek)
                 }
-                ForEach(Array(games.enumerated()), id: \.element.id) { index, game in
+                ForEach(Array(cardGames.enumerated()), id: \.element.id) { index, game in
                     HStack {
-                        Text("\(index + 1). \(game.away) at \(game.home)").fontWeight(.semibold)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(index + 1). \(game.away) at \(game.home)").fontWeight(.semibold)
+                            Text(favoriteSpreadLabel(favorite: game.favorite == "away" ? game.away : game.home, spread: Double(game.spread) ?? 0.5)).font(.caption)
+                            Text(game.kickoff.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                        }
                         if game.isRivalry || (isRivalryWeek && RivalryMatchupCatalog.match(away: game.away, home: game.home) != nil) { Spacer(); Text("🔥 GRUDGE").font(.caption2.weight(.black)).foregroundStyle(.red) }
                     }
                 }
+                if manualNFL { Text("Manual source: \(manualSource)").font(.caption) }
                 Divider()
                 Text(propQuestion).fontWeight(.semibold)
                 Text("\(propA) / \(propB) · \(propPoints) points").font(.caption).foregroundStyle(.secondary)
@@ -4879,12 +6270,12 @@ struct CommissionerCardBuilderView: View {
                 Button {
                     Task { await publish() }
                 } label: {
-                    HStack { Spacer(); if publishing { ProgressView() } else { Text("PUBLISH WEEK \(membership.leagues.currentWeek)").fontWeight(.black) }; Spacer() }
+                    HStack { Spacer(); if publishing { ProgressView() } else { Text("PUBLISH WEEK \(operationalWeek)").fontWeight(.black) }; Spacer() }
                 }
                 .disabled(!isComplete || publishing)
                 .tint(.red)
                 if !isComplete {
-                    Label("Finish all five games and the prop. Almost only counts in horseshoes and bad parlays.", systemImage: "arrow.up.circle.fill")
+                    Label("Finish all \(targetCardSize) games and the prop. Almost only counts in horseshoes and bad parlays.", systemImage: "arrow.up.circle.fill")
                         .font(.footnote).foregroundStyle(identity.isNFL ? .red : .yellow)
                 }
                 if let errorMessage { Text(errorMessage).font(.footnote).foregroundStyle(.red) }
@@ -4897,15 +6288,41 @@ struct CommissionerCardBuilderView: View {
         .scrollContentBackground(.hidden)
         .background { if identity.isNFL { NflHomeBackdrop(phase: .regularSeason) } }
         .tint(identity.isNFL ? .blue : .green)
-        .task { await loadRoomFavorites() }
+        .task { await prepareLeagueWeek(); await loadRoomFavorites() }
         .contentMargins(.bottom, 36, for: .scrollContent)
+        .onChange(of: manualFingerprint) { _, _ in manualVerified = false }
         .navigationTitle("Build Card")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if step == 2, !availableOdds.isEmpty {
+                HStack {
+                    Text(identity.isNFL ? "CHOOSE 5–30 GAMES" : "CHOOSE 5–30 GAMES")
+                        .font(.caption.weight(.black))
+                    Spacer()
+                    Text("\(selectedOddsIds.count) / \(selectionMaximum)")
+                        .font(.headline.monospacedDigit().weight(.black))
+                        .foregroundStyle(selectionCountIsValid ? deskAccent : .primary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(deskAccent.opacity(0.65)).frame(height: 1)
+                }
+            }
+        }
+    }
+
+    private var cardGames: [CommissionerGameDraft] {
+        guard !availableOdds.isEmpty else { return games }
+        let count = lockedCardSize ?? selectedOddsIds.count
+        return Array(games.prefix(count))
     }
 
     private var isComplete: Bool {
-        games.allSatisfy {
+        cardGames.count == targetCardSize
+        && (!manualNFL || manualIssue == nil)
+        && cardGames.allSatisfy {
             !$0.away.trimmingCharacters(in: .whitespaces).isEmpty
             && !$0.home.trimmingCharacters(in: .whitespaces).isEmpty
             && Double($0.spread).map(isNoPushSpread) == true
@@ -4920,6 +6337,44 @@ struct CommissionerCardBuilderView: View {
         ["ODDS", "GAMES", "PROP", "PREVIEW"][number - 1]
     }
 
+    private var targetCardSize: Int {
+        if let lockedCardSize { return lockedCardSize }
+        if step >= 3, !selectedOddsIds.isEmpty { return selectedOddsIds.count }
+        return WeeklyCardSizePolicy.size(sportId: identity.sportId, requested: cardSize)
+    }
+    private var selectionMaximum: Int { 30 }
+    private var selectionCountIsValid: Bool {
+        (5...30).contains(selectedOddsIds.count)
+    }
+
+    private func resizeCard(to requestedSize: Int) {
+        guard !identity.isNFL, step == 1, !pullingOdds else { return }
+        let size = WeeklyCardSizePolicy.size(sportId: identity.sportId, requested: requestedSize)
+        cardSize = size
+        selectedOddsIds = []
+        games = (0..<size).map { _ in CommissionerGameDraft() }
+    }
+
+    private func lockSelectionAndOpenProp() {
+        guard selectionCountIsValid else { return }
+        let chosenSize = selectedOddsIds.count
+        lockedCardSize = chosenSize
+        cardSize = chosenSize
+        games = Array(games.prefix(chosenSize))
+        prepareProp()
+        step = 3
+    }
+
+    private func reopenSelection() {
+        lockedCardSize = nil
+        if !manualNFL, games.count < 30 {
+            games.append(contentsOf: (games.count..<30).map { _ in CommissionerGameDraft() })
+            cardSize = 30
+            toggleOddsPopulation()
+        }
+        step = 2
+    }
+
     private var propIsComplete: Bool {
         !propQuestion.trimmingCharacters(in: .whitespaces).isEmpty
         && !propA.trimmingCharacters(in: .whitespaces).isEmpty
@@ -4931,8 +6386,8 @@ struct CommissionerCardBuilderView: View {
         let sport = membership.leagues.sportId.lowercased() == "nfl" ? "nfl" : "cfb"
         return automaticFootballProps.filter {
             ($0.sport == nil || $0.sport == sport)
-            && ($0.week == nil || $0.week == membership.leagues.currentWeek)
-        }
+            && ($0.week == nil || $0.week == operationalWeek)
+        }.map { $0.sized(targetCardSize) }
     }
 
     private func prepareProp() {
@@ -4948,26 +6403,90 @@ struct CommissionerCardBuilderView: View {
         propPoints = 3
     }
 
+    private func cardSizedCopy(_ source: String) -> String {
+        AutomaticPropCopyPolicy.resolved(source, cardSize: targetCardSize, sportId: identity.sportId)
+    }
+
     private func pullOdds() async {
         guard let token = auth.token else { return }
+        guard seasonBuildIsOpen else {
+            errorMessage = SeasonCardBuildGate.lockedMessage(sportId: membership.leagues.sportId, week: operationalWeek)
+            return
+        }
         pullingOdds = true
         errorMessage = nil
         do {
-            let feed = try await SupabaseAPI.footballOdds(token: token, leagueId: membership.leagueId, sportId: membership.leagues.sportId, weekNumber: membership.leagues.currentWeek)
+            let feed = try await SupabaseAPI.footballOdds(token: token, leagueId: membership.leagueId, sportId: membership.leagues.sportId, weekNumber: operationalWeek)
             availableOdds = feed.games
+            games = (0..<30).map { _ in CommissionerGameDraft() }
+            cardSize = 30
+            manualNFL = false
+            lockedCardSize = nil
             selectedOddsIds = []
             let quota = feed.remaining.map { " · \($0) API requests remain" } ?? ""
-            oddsNotice = "Pulled \(feed.games.count) games\(quota). Pick five. Try to look decisive."
+            oddsNotice = identity.isNFL && feed.games.isEmpty
+                ? "No lines are available from the odds feed for this week. You can build with verified manual lines."
+                : identity.isNFL
+                ? "Pulled \(feed.games.count) games\(quota). Choose 5–30 games."
+                : "Pulled \(feed.games.count) games\(quota). Keep the best 5–30, then open the prop question."
         } catch { errorMessage = error.localizedDescription }
         pullingOdds = false
+    }
+
+    private var manualFingerprint: String {
+        manualSource + games.map { "\($0.away)|\($0.home)|\($0.spread)|\($0.favorite)|\($0.kickoff.timeIntervalSince1970)" }.joined(separator: ";")
+    }
+
+    private var manualIssue: String? {
+        NFLManualCardPolicy.issue(
+            entries: games.map { .init(away: $0.away, home: $0.home, spread: Double($0.spread), kickoff: $0.kickoff) },
+            source: manualSource, verified: manualVerified, window: manualWindow,
+            validTeams: Set(FootballTeamCatalog.teams(for: "nfl").map(\.name))
+        )
+    }
+
+    @MainActor private func openManualNFL() async {
+        guard let token = auth.token, !loadingManualWindow else { return }
+        loadingManualWindow = true
+        defer { loadingManualWindow = false }
+        do {
+            guard let season = try await SupabaseAPI.relevantSportSeasonWindow(token: token, sportId: "nfl"),
+                  let window = try await SupabaseAPI.sportCardWindow(token: token, sportId: "nfl", seasonKey: season.seasonKey, week: operationalWeek),
+                  let start = footballKickoffDate(window.windowStartsAt),
+                  let end = footballKickoffDate(window.windowEndsAt), end > max(start, Date()),
+                  let opens = footballKickoffDate(window.firstGameAt), Date() >= opens.addingTimeInterval(-7 * 86400) else {
+                errorMessage = "The week calendar is unavailable or this card is not open. Try again after refreshing the league."
+                return
+            }
+            manualWindow = DateInterval(start: start, end: end)
+            if !manualNFL {
+                games = (0..<5).map { _ in
+                    var game = CommissionerGameDraft()
+                    game.kickoff = max(start, Date().addingTimeInterval(3600))
+                    return game
+                }
+                manualVerified = false
+            }
+            manualNFL = true
+            availableOdds = []
+            selectedOddsIds = []
+            lockedCardSize = nil
+            cardSize = games.count
+            errorMessage = nil
+            step = 2
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func toggleOdds(_ odds: OddsGame) {
         if selectedOddsIds.contains(odds.id) {
             selectedOddsIds.remove(odds.id)
-        } else if selectedOddsIds.count < 5 {
+        } else if selectedOddsIds.count < selectionMaximum {
             selectedOddsIds.insert(odds.id)
         }
+        toggleOddsPopulation()
+    }
+
+    private func toggleOddsPopulation() {
         let chosen = availableOdds.filter { selectedOddsIds.contains($0.id) }
         for index in games.indices {
             guard index < chosen.count else { continue }
@@ -4981,7 +6500,10 @@ struct CommissionerCardBuilderView: View {
         }
     }
 
-    private func rank(_ team: String, _ rank: Int?) -> String { rank.map { "#\($0) \(team)" } ?? team }
+    private func rankedOddsTeam(_ team: String, rank: Int?) -> some View {
+        Text(rank.map { "#\($0) \(team)" } ?? team)
+            .foregroundStyle(RankedTeamTier(rank: rank).color)
+    }
     private func oddsLine(_ game: OddsGame) -> String {
         let favorite = game.favorite == "away" ? game.awayTeam : game.homeTeam
         let book = game.bookmaker.map { " · \($0)" } ?? ""
@@ -5002,20 +6524,37 @@ struct CommissionerCardBuilderView: View {
         roomFavoriteTeamIds = favorites.map(\.teamId)
     }
 
+    @MainActor private func prepareLeagueWeek() async {
+        defer { preparingWeek = false }
+        guard let token = auth.token else { return }
+        do { operationalWeek = try await SupabaseAPI.syncDormantLeagueWeek(token: token, leagueId: membership.leagueId) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
     private func publish() async {
         guard let token = auth.token else { return }
+        guard !manualNFL || manualIssue == nil else {
+            errorMessage = manualIssue
+            return
+        }
         publishing = true
         do {
             let formatter = ISO8601DateFormatter()
-            let payload: [[String: Any]] = games.enumerated().map { index, game in
+            let payload: [[String: Any]] = cardGames.enumerated().map { index, game in
                 ["sort_order": index, "away_team": game.away, "home_team": game.home, "spread": noPushSpread(Double(game.spread) ?? 0.5),
-                 "favorite": game.favorite, "start_time": formatter.string(from: game.kickoff), "bookmaker": "Manual", "away_rank": NSNull(), "home_rank": NSNull(),
+                 "favorite": game.favorite, "start_time": formatter.string(from: game.kickoff), "bookmaker": manualNFL ? "Manual: " + manualSource.trimmingCharacters(in: .whitespacesAndNewlines) : "Manual", "away_rank": NSNull(), "home_rank": NSNull(),
                  "is_rivalry": isRivalryWeek && (game.isRivalry || RivalryMatchupCatalog.match(away: game.away, home: game.home) != nil)]
             }
-            try await SupabaseAPI.publishWeekCard(token: token, leagueId: membership.leagueId, weekNumber: membership.leagues.currentWeek, games: payload, propQuestion: propQuestion, propA: propA, propB: propB, propPoints: propPoints)
+            try await SupabaseAPI.publishWeekCard(token: token, leagueId: membership.leagueId, weekNumber: operationalWeek, games: payload, propQuestion: propQuestion, propA: propA, propB: propB, propPoints: propPoints)
             dismiss()
         } catch { errorMessage = error.localizedDescription }
         publishing = false
+    }
+}
+
+enum WeeklyCardSizePolicy {
+    static func size(sportId: String, requested: Int) -> Int {
+        min(30, max(5, requested))
     }
 }
 
@@ -5036,6 +6575,57 @@ func isNoPushSpread(_ value: Double) -> Bool {
         && magnitude.truncatingRemainder(dividingBy: 1) == 0.5
 }
 
+private struct WeeklyHonorsPresentation {
+    let week: Int
+    let crownName: String?
+    let crownPoints: Int?
+    let shameName: String?
+    let shamePoints: Int?
+}
+
+private struct WeeklyHonorsHomeDisplay: View {
+    let presentation: WeeklyHonorsPresentation
+    let isNFL: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("WEEK \(presentation.week) · HOLDING COURT").font(.system(size: 8, weight: .black)).tracking(1.4).foregroundStyle(.white.opacity(0.58))
+                Spacer()
+                Text("ON DISPLAY ALL WEEK").font(.system(size: 7, weight: .black)).tracking(1).foregroundStyle(isNFL ? .cyan : .yellow)
+            }
+            HStack(spacing: 10) {
+                if let name = presentation.crownName {
+                    honorCard(title: "THE CROWN", name: name, points: presentation.crownPoints, asset: isNFL ? "NflGridironCrownArtifact" : "InsufferableCrownArtifact", color: isNFL ? .cyan : .yellow)
+                }
+                if let name = presentation.shameName {
+                    honorCard(title: "CROWN OF SHAME", name: name, points: presentation.shamePoints, asset: "ToiletCrownCheevoArtifact", color: .red)
+                }
+            }
+        }
+        .padding(12)
+        .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: isNFL ? 7 : 16))
+        .overlay(RoundedRectangle(cornerRadius: isNFL ? 7 : 16).stroke((isNFL ? Color.cyan : Color.yellow).opacity(0.34)))
+    }
+
+    private func honorCard(title: String, name: String, points: Int?, asset: String, color: Color) -> some View {
+        VStack(spacing: 3) {
+            ZStack {
+                RadialGradient(colors: [color.opacity(0.32), .clear], center: .center, startRadius: 3, endRadius: 48)
+                Image(asset).resizable().scaledToFit().padding(2)
+            }
+            .frame(height: 76)
+            Text(title).font(.system(size: 7, weight: .black)).tracking(1).foregroundStyle(color).multilineTextAlignment(.center)
+            Text(name.uppercased()).font(.subheadline.weight(.black)).fontWidth(.condensed).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.68)
+            if let points { Text("\(points) PTS").font(.system(size: 8, weight: .black)).foregroundStyle(.white.opacity(0.52)) }
+        }
+        .frame(maxWidth: .infinity).padding(.horizontal, 7).padding(.vertical, 8)
+        .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(color.opacity(0.30)))
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct StatusCard: View {
     let kicker: String
     let title: String
@@ -5051,7 +6641,7 @@ private struct StatusCard: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(kicker).font(emergency ? .headline.weight(.black) : .caption2.weight(.black)).tracking(emergency ? 1.2 : 2).foregroundStyle(emergency ? .white : accent)
             HStack {
-                Text(title).font(emergency ? .system(size: 34, weight: .black) : (featured ? .system(size: 25, weight: .black) : .title3.weight(.black))).fontWidth(featured ? .condensed : .standard)
+                Text(title).font(emergency ? .system(size: 34, weight: .black) : (featured ? .system(size: 29, weight: .black) : .title3.weight(.black))).fontWidth(featured ? .condensed : .standard)
                 Spacer(minLength: 6)
                 if let icon {
                     Image(systemName: icon).font(emergency ? .system(size: 30, weight: .black) : (featured ? .title2 : .headline)).foregroundStyle(emergency ? .white : accent)
@@ -5070,7 +6660,7 @@ private struct StatusCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(emergency ? 26 : (featured ? 22 : 18))
         .background(
-            LinearGradient(colors: emergency ? [Color.red.opacity(0.96), Color(red: 0.35, green: 0, blue: 0), .black.opacity(0.9)] : [.black.opacity(featured ? 0.72 : 0.76), accent.opacity(featured ? 0.20 : 0.10)], startPoint: .leading, endPoint: .trailing),
+            LinearGradient(colors: emergency ? [Color.red.opacity(0.96), Color(red: 0.35, green: 0, blue: 0), .black.opacity(0.9)] : [.black.opacity(featured ? 0.46 : 0.42), accent.opacity(featured ? 0.17 : 0.10)], startPoint: .leading, endPoint: .trailing),
             in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 22, bottomTrailingRadius: 4, topTrailingRadius: 22)
         )
         .overlay(alignment: .leading) { Rectangle().fill(emergency ? .white : accent).frame(width: emergency ? 7 : (featured ? 4 : 2)).padding(.vertical, emergency ? 8 : 12) }
@@ -5349,13 +6939,36 @@ private struct ProfileShrineBackdrop: View {
 
 struct LockerRoomView: View {
     private static let bottomAnchor = "locker-room-bottom"
+    private static let previewUserID = UUID(uuidString: "20000000-0000-0000-0000-000000000034")!
+    private static let previewLeagueID = UUID(uuidString: "10000000-0000-0000-0000-000000000034")!
+    private var isPreview: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--locker-preview")
+        #else
+        false
+        #endif
+    }
+    private var currentUserID: UUID? { isPreview ? Self.previewUserID : auth.user?.id }
+    @State private var previewPhotos: [UUID: Data] = [:]
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var safety = LockerSafetyStore()
     let leagueOverride: LeagueMembership?
+    let onBack: (() -> Void)?
     @State private var league: LeagueMembership?
     @State private var messages: [LockerMessage] = []
     @State private var draft = ""
+    @State private var draftID = UUID()
+    @State private var replyingTo: LockerMessage?
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var photoData: Data?
+    @State private var uploadedPhotoPath: String?
+    @State private var preparingPhoto = false
+    @State private var isAtBottom = false
+    @State private var hasNewMessages = false
+    @State private var roomVisible = false
+    @State private var refreshingMessages = false
     @State private var loading = true
     @State private var sending = false
     @State private var reactingTo: String?
@@ -5364,18 +6977,32 @@ struct LockerRoomView: View {
     @State private var latestTrophyByUser: [UUID: ProfileTrophy] = [:]
     @FocusState private var composerFocused: Bool
     private var identity: SportIdentity { SportIdentity(league?.leagues.sportId ?? leagueOverride?.leagues.sportId) }
+    private var accent: Color { identity.isFieldhouse ? identity.accent : (identity.isNFL ? .cyan : .green) }
+    private var liveWireTitle: String {
+        if identity.isNCAAW { return "NCAAW FIELDHOUSE LIVE WIRE" }
+        if identity.isFieldhouse { return "NCAAM FIELDHOUSE LIVE WIRE" }
+        return identity.isNFL ? "SUNDAY LIVE WIRE" : "LIVE WIRE"
+    }
+    private var navigationTitle: String {
+        identity.isFieldhouse ? "FIELDHOUSE LOCKER ROOM" : (identity.isNFL ? "NFL LOCKER ROOM" : "LOCKER ROOM")
+    }
 
     private var cleanDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var visibleMessages: [LockerMessage] {
         messages.filter { !safety.blockedUserIDs.contains($0.userId) }
     }
 
-    init(leagueOverride: LeagueMembership? = nil) { self.leagueOverride = leagueOverride }
+    init(leagueOverride: LeagueMembership? = nil, onBack: (() -> Void)? = nil) {
+        self.leagueOverride = leagueOverride
+        self.onBack = onBack
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
-                if identity.isNFL { NflHomeBackdrop(phase: .regularSeason) } else { LockerTunnelBackdrop() }
+                if identity.isNFL { NflHomeBackdrop(phase: .regularSeason) }
+                else if identity.isFieldhouse { FieldhouseBackdrop(leagueOverride: identity.isNCAAW ? .ncaaw : .ncaam) }
+                else { LockerTunnelBackdrop() }
                 if loading {
                     VStack(spacing: 12) {
                         ProgressView().tint(.red).scaleEffect(1.3)
@@ -5392,53 +7019,35 @@ struct LockerRoomView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 14) {
-                                VStack(alignment: .leading, spacing: 7) {
-                                    HStack {
-                                        Label(identity.isNFL ? "SUNDAY LIVE WIRE" : "LIVE WIRE", systemImage: "bolt.fill")
-                                            .font(.caption2.weight(.black)).tracking(2).foregroundStyle(identity.isNFL ? .cyan : .green)
-                                        Spacer()
-                                        Text("\(messages.count) RECEIPT\(messages.count == 1 ? "" : "S")")
-                                            .font(.caption2.weight(.black)).tracking(1).foregroundStyle(.white.opacity(0.45))
-                                    }
-                                    Text("THE LOCKER\nROOM").font(.system(size: 38, weight: .black)).fontWidth(.condensed).lineSpacing(-5)
-                                    Text("NO PRESS. NO PR TEAM. NO ALIBIS.").font(.system(size: 9, weight: .black)).tracking(1.6).foregroundStyle(.red)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(20)
-                                .background(LinearGradient(colors: [.black.opacity(0.88), .red.opacity(0.18)], startPoint: .leading, endPoint: .trailing), in: UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24))
-                                .overlay(alignment: .leading) { Rectangle().fill(.red).frame(width: 4).padding(.vertical, 12) }
-                                .overlay(UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24).stroke(.red.opacity(0.5)))
+                                roomHeader
 
                                 ForEach(visibleMessages) { message in
-                                    LockerBubble(
-                                        message: message,
-                                        currentUserId: auth.user?.id,
-                                        sportId: league?.leagues.sportId ?? leagueOverride?.leagues.sportId ?? "cfb",
-                                        trophy: latestTrophyByUser[message.userId],
-                                        reactingTo: reactingTo,
-                                        onReaction: { emoji in Task { await react(to: message, emoji: emoji) } }
-                                    )
-                                    .id(message.id)
-                                    .contextMenu {
-                                        if message.userId != auth.user?.id {
-                                            Button {
-                                                Task { await report(message) }
-                                            } label: {
-                                                Label("Report Message", systemImage: "exclamationmark.bubble.fill")
-                                            }
-                                            Button(role: .destructive) {
-                                                safety.block(message.userId)
-                                            } label: {
-                                                Label("Block Player", systemImage: "person.crop.circle.badge.xmark")
-                                            }
-                                        }
-                                    }
+                                    messageRow(message, proxy: proxy)
                                 }
 
                                 Color.clear
                                     .frame(height: 1)
                                     .id(Self.bottomAnchor)
+                                    .background {
+                                        GeometryReader { geometry in
+                                            Color.clear.preference(key: LockerScrollMeasurements.self,
+                                                value: ["bottom": geometry.frame(in: .named("locker-scroll")).minY])
+                                        }
+                                    }
                             }
                             .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 24)
+                        }
+                        .coordinateSpace(name: "locker-scroll")
+                        .background {
+                            GeometryReader { geometry in
+                                Color.clear.preference(key: LockerScrollMeasurements.self, value: ["height": geometry.size.height])
+                            }
+                        }
+                        .onPreferenceChange(LockerScrollMeasurements.self) { measurements in
+                            guard let bottom = measurements["bottom"], let height = measurements["height"] else { return }
+                            let visible = bottom >= 0 && bottom <= height
+                            isAtBottom = visible
+                            if visible { hasNewMessages = false; markRead() }
                         }
                         .scrollDismissesKeyboard(.interactively)
                         .refreshable { await load() }
@@ -5447,17 +7056,41 @@ struct LockerRoomView: View {
                                 proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
                             }
                         }
-                        .onChange(of: visibleMessages.count) { _, _ in
-                            proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                        .onChange(of: visibleMessages.last?.id) { _, _ in
+                            if isAtBottom || visibleMessages.last?.userId == currentUserID {
+                                proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                                markRead()
+                            } else { hasNewMessages = true }
+                        }
+                        .overlay(alignment: .bottom) {
+                            if hasNewMessages {
+                                Button {
+                                    withAnimation { proxy.scrollTo(Self.bottomAnchor, anchor: .bottom) }
+                                    hasNewMessages = false
+                                } label: { Label("New messages", systemImage: "arrow.down") }
+                                .buttonStyle(.borderedProminent).tint(accent).padding(.bottom, 8)
+                            }
                         }
                     }
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
             .toolbar {
+                #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("--locker-scroll-preview") {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Simulate message") {
+                            messages.append(LockerMessage(id: UUID(), leagueId: messages.first!.leagueId, userId: UUID(),
+                                body: "New incoming test message", createdAt: "2026-09-14T12:01:00Z", profiles: nil, lockerMessageReactions: []))
+                        }
+                    }
+                }
+                #endif
+                if let onBack {
+                    ToolbarItem(placement: .topBarLeading) { RootBackButton(action: onBack) }
+                }
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
-                        Text(identity.isNFL ? "NFL LOCKER ROOM" : "LOCKER ROOM").font(.caption.weight(.black)).foregroundStyle(identity.isNFL ? .cyan : .green)
+                        Text(navigationTitle).font(.caption.weight(.black)).foregroundStyle(accent)
                         Text(league?.leagues.name ?? "Your league").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -5469,6 +7102,16 @@ struct LockerRoomView: View {
             }
             .safeAreaInset(edge: .bottom) { composer }
             .task(id: leagueOverride?.leagueId ?? auth.selectedLeagueId) { await load() }
+            .onAppear { roomVisible = true }
+            .onDisappear { roomVisible = false }
+            .task(id: roomVisible && scenePhase == .active) {
+                guard roomVisible, scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                    await refreshMessages()
+                }
+            }
+            .task(id: pickedPhoto) { await preparePhoto() }
             .alert("LOCKER ROOM REPORT", isPresented: Binding(get: { reportNotice != nil }, set: { if !$0 { reportNotice = nil } })) {
                 Button("OK") { reportNotice = nil }
                 Button("CONTACT SUPPORT") { openURL(AppLinks.support) }
@@ -5478,20 +7121,107 @@ struct LockerRoomView: View {
         }
     }
 
+    private var roomHeader: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label(liveWireTitle, systemImage: "bolt.fill")
+                    .font(.caption2.weight(.black)).tracking(2).foregroundStyle(accent)
+                Spacer()
+                Text("\(messages.count) RECEIPT\(messages.count == 1 ? "" : "S")")
+                    .font(.caption2.weight(.black)).tracking(1).foregroundStyle(.white.opacity(0.45))
+            }
+            Text("THE LOCKER\nROOM").font(.system(size: 38, weight: .black)).fontWidth(.condensed).lineSpacing(-5)
+            Text("NO PRESS. NO PR TEAM. NO ALIBIS.").font(.system(size: 9, weight: .black)).tracking(1.6).foregroundStyle(.red)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(20)
+        .background(LinearGradient(colors: [.black.opacity(0.88), .red.opacity(0.18)], startPoint: .leading, endPoint: .trailing), in: UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24))
+        .overlay(alignment: .leading) { Rectangle().fill(.red).frame(width: 4).padding(.vertical, 12) }
+        .overlay(UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 24, bottomTrailingRadius: 3, topTrailingRadius: 24).stroke(.red.opacity(0.5)))
+
+    }
+
+    private func messageRow(_ message: LockerMessage, proxy: ScrollViewProxy) -> some View {
+        LockerBubble(
+            message: message,
+            currentUserId: currentUserID,
+            sportId: league?.leagues.sportId ?? leagueOverride?.leagues.sportId ?? "cfb",
+            trophy: latestTrophyByUser[message.userId],
+            reactingTo: reactingTo,
+            replyParent: visibleMessages.first { $0.id == message.replyToId },
+            onReply: { replyingTo = message; composerFocused = true },
+            onOpenReply: { if let id = message.replyToId { withAnimation { proxy.scrollTo(id, anchor: .center) } } },
+            onReaction: { emoji in Task { await react(to: message, emoji: emoji) } },
+            onReport: { Task { await report(message) } },
+            onBlock: {
+                safety.block(message.userId)
+                reportNotice = "\(message.authorName) is blocked. Their Locker Room messages are now hidden on this device."
+            },
+            previewPhoto: previewPhotos[message.id]
+        )
+        .id(message.id)
+        .contextMenu {
+            if message.userId != auth.user?.id {
+                Button {
+                    Task { await report(message) }
+                } label: {
+                    Label("Report Message", systemImage: "exclamationmark.bubble.fill")
+                }
+                Button(role: .destructive) {
+                    safety.block(message.userId)
+                } label: {
+                    Label("Block Player", systemImage: "person.crop.circle.badge.xmark")
+                }
+            }
+        }
+    }
+
+
+
     private var composer: some View {
         VStack(spacing: 6) {
             if let errorMessage {
                 Text(errorMessage).font(.caption).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let replyingTo {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Replying to \(replyingTo.authorName)").font(.caption.weight(.bold))
+                        Text(replyingTo.replyPreview).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { self.replyingTo = nil } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }
+                        .accessibilityLabel("Cancel reply")
+                }.foregroundStyle(accent)
+            }
+            if preparingPhoto { ProgressView("Preparing photo…") }
+            if let photoData, let preview = UIImage(data: photoData) {
+                HStack {
+                    Image(uiImage: preview).resizable().scaledToFit().frame(height: 80).clipShape(RoundedRectangle(cornerRadius: 8))
+                    Text("Photo ready").font(.caption)
+                    Spacer()
+                    Button {
+                        self.photoData = nil; pickedPhoto = nil; uploadedPhotoPath = nil
+                    } label: { Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44) }
+                    .accessibilityLabel("Remove attached photo")
+                }
+            }
             HStack(alignment: .bottom, spacing: 10) {
+                PhotosPicker(selection: $pickedPhoto, matching: .images) {
+                    Image(systemName: "photo.badge.plus").frame(width: 44, height: 44)
+                }
+                .foregroundStyle(accent)
+                .accessibilityLabel("Attach photo from your phone")
+                .disabled(preparingPhoto)
                 TextField("Deliver a questionable take…", text: $draft, axis: .vertical)
+                    .accessibilityIdentifier("locker-composer")
                     .focused($composerFocused)
                     .lineLimit(1...4)
                     .padding(.horizontal, 14).padding(.vertical, 11)
                     .background(.black.opacity(0.92), in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 18, bottomTrailingRadius: 4, topTrailingRadius: 18))
                     .overlay(UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 18, bottomTrailingRadius: 4, topTrailingRadius: 18).stroke(.red.opacity(0.42)))
                     .onChange(of: draft) { _, value in
-                        if value.count > 280 { draft = String(value.prefix(280)) }
+                        let fitted = LockerTextPolicy.fitted(value)
+                        if value != fitted { draft = fitted }
                         errorMessage = nil
                     }
                 Button { Task { await send() } } label: {
@@ -5499,27 +7229,64 @@ struct LockerRoomView: View {
                     else { Image(systemName: "arrow.up").fontWeight(.black).frame(width: 42, height: 42) }
                 }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.circle).tint(.red)
-                .disabled(cleanDraft.isEmpty || sending || league == nil)
+                .accessibilityLabel("Send post")
+                .disabled((cleanDraft.isEmpty && photoData == nil) || sending || preparingPhoto || (league == nil && !isPreview))
             }
             HStack {
-                Text(cleanDraft.isEmpty ? "Receipts last longer than courage." : "\(draft.count)/280")
+                Text(cleanDraft.isEmpty ? "Receipts last longer than courage." : "\(LockerTextPolicy.length(draft))/280")
                 Spacer()
                 if composerFocused {
                     Button { composerFocused = false } label: {
                         Label("HIDE KEYBOARD", systemImage: "keyboard.chevron.compact.down").fontWeight(.black)
-                    }.foregroundStyle(identity.isNFL ? .cyan : .green)
+                    }.foregroundStyle(accent)
                 } else {
                     Text("POSTS TO THE WHOLE LEAGUE").fontWeight(.black)
                 }
             }
             .font(.caption2).foregroundStyle(.secondary)
         }
+        .disabled(sending)
         .padding(.horizontal).padding(.top, 8).padding(.bottom, 4)
         .background(.black.opacity(0.90))
-        .overlay(alignment: .top) { Rectangle().fill(LinearGradient(colors: [.red, identity.isNFL ? .cyan : .green], startPoint: .leading, endPoint: .trailing)).frame(height: 2) }
+        .overlay(alignment: .top) { Rectangle().fill(LinearGradient(colors: [.red, accent], startPoint: .leading, endPoint: .trailing)).frame(height: 2) }
+    }
+
+    private func markRead() {
+        guard let league, let userId = auth.user?.id, isAtBottom, roomVisible, scenePhase == .active else { return }
+        LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, userId: userId, messages: messages)
+    }
+
+    private func refreshMessages() async {
+        guard !refreshingMessages, !sending, let league, let token = auth.token else { return }
+        refreshingMessages = true
+        defer { refreshingMessages = false }
+        do {
+            let fresh = try await SupabaseAPI.lockerMessages(token: token, leagueId: league.leagueId)
+            guard !Task.isCancelled, self.league?.leagueId == league.leagueId else { return }
+            messages = fresh
+            markRead()
+        } catch {
+            // Preserve the conversation and draft during a brief connection interruption.
+        }
     }
 
     private func load() async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--locker-preview") {
+            messages = [LockerMessage(id: UUID(uuidString: "30000000-0000-0000-0000-000000000001")!,
+                                      leagueId: UUID(), userId: UUID(), body: "Who has the best picks this week?",
+                                      createdAt: "2026-09-14T12:00:00Z", profiles: nil, lockerMessageReactions: [])]
+            if ProcessInfo.processInfo.arguments.contains("--locker-scroll-preview") {
+                messages = (1...30).map { number in
+                    LockerMessage(id: UUID(), leagueId: UUID(), userId: UUID(), body: "Earlier conversation message \(number)",
+                        createdAt: "2026-09-14T12:00:00Z", profiles: nil, lockerMessageReactions: [])
+                }
+            }
+            loading = false
+            return
+        }
+        #endif
+
         guard let token = auth.token, let user = auth.user else { return }
         loading = messages.isEmpty
         do {
@@ -5529,12 +7296,16 @@ struct LockerRoomView: View {
             } else {
                 active = try await SupabaseAPI.activeLeague(token: token, userId: user.id, preferredLeagueId: auth.selectedLeagueId)
             }
+            if let previous = league, previous.leagueId != active.leagueId {
+                messages = []; draft = ""; draftID = UUID(); replyingTo = nil
+                pickedPhoto = nil; photoData = nil; uploadedPhotoPath = nil
+            }
             league = active
             async let loadedMessages = SupabaseAPI.lockerMessages(token: token, leagueId: active.leagueId)
             async let loadedTrophies = SupabaseAPI.leagueTrophies(token: token, leagueId: active.leagueId)
             async let loadedStandings = SupabaseAPI.standings(token: token, leagueId: active.leagueId)
             messages = try await loadedMessages
-            LeagueAttentionStore.markLockerRead(leagueId: active.leagueId, messages: messages)
+            markRead()
             let trophies = (try? await loadedTrophies) ?? []
             let standings = (try? await loadedStandings) ?? []
             latestTrophyByUser = resolvedTrophyMap(live: trophies, standings: standings)
@@ -5546,24 +7317,68 @@ struct LockerRoomView: View {
     }
 
     private func send() async {
+        #if DEBUG
+        if isPreview {
+            guard !preparingPhoto, !cleanDraft.isEmpty || photoData != nil else { return }
+            let text = cleanDraft.isEmpty ? "Photo" : cleanDraft
+            guard LockerContentSafety.violation(in: text) == nil else {
+                errorMessage = "That message violates the Locker Room safety rules and was not posted."
+                return
+            }
+            let id = draftID
+            if let photoData { previewPhotos[id] = photoData }
+            messages.append(LockerMessage(id: id, leagueId: Self.previewLeagueID, userId: Self.previewUserID,
+                body: text, createdAt: ISO8601DateFormatter().string(from: Date()), profiles: nil,
+                lockerMessageReactions: [], replyToId: replyingTo?.id))
+            draft = ""; draftID = UUID(); replyingTo = nil
+            photoData = nil; pickedPhoto = nil; uploadedPhotoPath = nil; errorMessage = nil
+            return
+        }
+        #endif
         guard let token = auth.token, let user = auth.user, let league else { return }
-        let text = cleanDraft
-        guard !text.isEmpty else { return }
+        guard !sending, !preparingPhoto, !cleanDraft.isEmpty || photoData != nil else { return }
+        let text = cleanDraft.isEmpty ? "Photo" : cleanDraft
         if LockerContentSafety.violation(in: text) != nil {
             errorMessage = "That message violates the Locker Room safety rules and was not posted."
             return
         }
         sending = true
         do {
-            try await SupabaseAPI.postLockerMessage(token: token, leagueId: league.leagueId, userId: user.id, body: text)
-            draft = ""
-            messages = try await SupabaseAPI.lockerMessages(token: token, leagueId: league.leagueId)
-            LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, messages: messages)
-            errorMessage = nil
+            if let photoData, uploadedPhotoPath == nil {
+                uploadedPhotoPath = try await SupabaseAPI.uploadLockerPhoto(token: token, leagueId: league.leagueId, userId: user.id, jpeg: photoData)
+            }
+            try await SupabaseAPI.postLockerMessage(token: token, leagueId: league.leagueId, userId: user.id, body: text,
+                                                   id: draftID, replyToId: replyingTo?.id, imagePath: uploadedPhotoPath)
+            draft = ""; draftID = UUID(); replyingTo = nil
+            photoData = nil; pickedPhoto = nil; uploadedPhotoPath = nil
+            do {
+                messages = try await SupabaseAPI.lockerMessages(token: token, leagueId: league.leagueId)
+                LeagueAttentionStore.markLockerRead(leagueId: league.leagueId, userId: user.id, messages: messages)
+                errorMessage = nil
+            } catch {
+                errorMessage = "Your post was saved. Pull down to refresh the room."
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
         sending = false
+    }
+
+    @MainActor private func preparePhoto() async {
+        guard let item = pickedPhoto else { return }
+        preparingPhoto = true
+        defer { preparingPhoto = false }
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw LockerPhotoError(message: "That photo could not be opened. Choose another image.")
+            }
+            let jpeg = try await Task.detached(priority: .userInitiated) { try LockerPhotoPolicy.prepare(data) }.value
+            try Task.checkCancellation()
+            photoData = jpeg
+            uploadedPhotoPath = nil
+            errorMessage = nil
+        } catch is CancellationError { }
+        catch { errorMessage = error.localizedDescription }
     }
 
     private func report(_ message: LockerMessage) async {
@@ -5577,6 +7392,16 @@ struct LockerRoomView: View {
     }
 
     private func react(to message: LockerMessage, emoji: String) async {
+        #if DEBUG
+        if isPreview, let index = messages.firstIndex(where: { $0.id == message.id }) {
+            if let reaction = messages[index].lockerMessageReactions.firstIndex(where: { $0.userId == Self.previewUserID && $0.emoji == emoji }) {
+                messages[index].lockerMessageReactions.remove(at: reaction)
+            } else {
+                messages[index].lockerMessageReactions.append(LockerReaction(id: UUID(), userId: Self.previewUserID, emoji: emoji))
+            }
+            return
+        }
+        #endif
         guard let token = auth.token, let user = auth.user, let league else { return }
         let key = "\(message.id)-\(emoji)"
         guard reactingTo != key else { return }
@@ -5605,13 +7430,22 @@ private struct LockerBubble: View {
     let sportId: String
     let trophy: ProfileTrophy?
     let reactingTo: String?
+    let replyParent: LockerMessage?
+    let onReply: () -> Void
+    let onOpenReply: () -> Void
     let onReaction: (String) -> Void
+    let onReport: () -> Void
+    let onBlock: () -> Void
+    var previewPhoto: Data? = nil
     @State private var showingTrophy = false
 
-    private let emojis = ["😂", "🔥", "💀", "🤡"]
+    @State private var showingEmojiPicker = false
+    private var emojis: [String] { LockerTextPolicy.reactions(existing: message.lockerMessageReactions.map(\.emoji)) }
     private var isMine: Bool { message.userId == currentUserId }
-    private var isNFL: Bool { sportId.lowercased() == "nfl" }
-    private var mineAccent: Color { isNFL ? .cyan : .green }
+    private var identity: SportIdentity { SportIdentity(sportId) }
+    private var isNFL: Bool { identity.isNFL }
+    private var mineAccent: Color { identity.isFieldhouse ? identity.accent : (isNFL ? .cyan : .green) }
+    private var otherNameAccent: Color { identity.isFieldhouse ? identity.secondaryAccent : (isNFL ? .red : .yellow) }
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
@@ -5623,7 +7457,7 @@ private struct LockerBubble: View {
                 HStack(spacing: 7) {
                     NavigationLink { PlayerProfileRouteView(userId: message.userId, fallbackName: message.authorName, sportId: sportId) } label: {
                         Text(isMine ? "YOU" : message.authorName.uppercased())
-                            .font(.system(size: 9, weight: .black)).tracking(1.2).foregroundStyle(isMine ? mineAccent : (isNFL ? .red : .yellow))
+                            .font(.system(size: 9, weight: .black)).tracking(1.2).foregroundStyle(isMine ? mineAccent : otherNameAccent)
                     }.buttonStyle(.plain)
                     if let trophy, let artifact = trophyArtifactName(for: trophy) {
                         Button { showingTrophy = true } label: {
@@ -5632,11 +7466,50 @@ private struct LockerBubble: View {
                         }.buttonStyle(.plain).accessibilityLabel("Open \(String(trophy.seasonYear)) championship trophy")
                     }
                     Text(timestamp.uppercased()).font(.system(size: 8, weight: .bold)).foregroundStyle(.white.opacity(0.35))
+                    if !isMine {
+                        Menu {
+                            Button(action: onReport) {
+                                Label("Report Message", systemImage: "exclamationmark.bubble.fill")
+                            }
+                            Button(role: .destructive, action: onBlock) {
+                                Label("Block Player", systemImage: "person.crop.circle.badge.xmark")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle.fill")
+                                .font(.system(size: 16, weight: .black))
+                                .foregroundStyle(.white.opacity(0.72))
+                        }
+                        .accessibilityLabel("Safety options for \(message.authorName)")
+                    }
                 }
-                Text(message.body)
-                    .font(.body.weight(.medium)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: isMine ? .trailing : .leading)
-                HStack(spacing: 5) {
+                if message.replyToId != nil {
+                    Button(action: onOpenReply) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(replyParent.map { "Reply to \($0.authorName)" } ?? "Reply to an unavailable post")
+                                .font(.caption.weight(.bold))
+                            if let replyParent { Text(replyParent.replyPreview).font(.caption).lineLimit(2) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .disabled(replyParent == nil)
+                }
+                if let previewPhoto, let image = UIImage(data: previewPhoto) {
+                    Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 300)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else if let path = message.photoPath { LockerPhotoView(path: path) }
+                if !message.displayBody.isEmpty {
+                    Text(message.displayBody)
+                        .font(.body.weight(.medium)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: isMine ? .trailing : .leading)
+                }
+                Button(action: onReply) {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left")
+                        .font(.caption.weight(.bold)).frame(minHeight: 32)
+                }.buttonStyle(.plain).foregroundStyle(mineAccent)
+                    .accessibilityLabel("Reply to \(message.authorName)")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 52), spacing: 5)], alignment: .leading, spacing: 7) {
                     ForEach(emojis, id: \.self) { emoji in
                         let reactions = message.lockerMessageReactions.filter { $0.emoji == emoji }
                         let selected = reactions.contains { $0.userId == currentUserId }
@@ -5653,6 +7526,9 @@ private struct LockerBubble: View {
                         .disabled(reactingTo == "\(message.id)-\(emoji)")
                         .accessibilityLabel(selected ? "Remove \(emoji) reaction" : "Add \(emoji) reaction")
                     }
+                    Button { showingEmojiPicker = true } label: {
+                        Image(systemName: "face.smiling").overlay(alignment: .bottomTrailing) { Image(systemName: "plus.circle.fill").font(.caption2) }.frame(minWidth: 44, minHeight: 44)
+                    }.buttonStyle(.plain).accessibilityLabel("Choose another emoji reaction")
                 }
             }
             .padding(13)
@@ -5666,6 +7542,7 @@ private struct LockerBubble: View {
                 ProfileAvatar(urlString: message.profiles?.avatarURL, name: message.authorName, size: 34, borderId: message.profiles?.equippedBorderId, accent: mineAccent)
             } else { Spacer(minLength: 34) }
         }
+        .sheet(isPresented: $showingEmojiPicker) { LockerEmojiPicker(onSelect: onReaction) }
         .sheet(isPresented: $showingTrophy) {
             if let trophy {
                 TrophyEvidenceView(trophy: trophy, title: trophy.trophyType.replacingOccurrences(of: "_", with: " ").uppercased())
@@ -5696,7 +7573,7 @@ private struct PlaceholderView: View {
     }
 }
 
-private struct YouView: View {
+struct YouView: View {
     @EnvironmentObject private var auth: AuthStore
     @State private var leagues: [LeagueMembership] = []
     @State private var profile: Profile?
@@ -5706,29 +7583,43 @@ private struct YouView: View {
     @State private var leagueStandings: [Standing] = []
     @State private var postseasonScorecards: [PostseasonScorecard] = []
     @State private var regularSeasonScorecards: [RegularSeasonScorecard] = []
+    @State private var activeWeekCard: WeekCard?
+    @State private var submittedUserIds: Set<UUID> = []
+    @State private var crystalBallPick: CrystalBallPick?
+    @State private var weeklyHonorCounts = WeeklyHonorCounts.empty
     @State private var selectedAchievement: ProfileAchievement?
     @State private var selectedTrophy: ProfileTrophy?
+    @State private var earnedSwagExpanded = false
+    let onBack: (() -> Void)?
+
+    init(onBack: (() -> Void)? = nil) { self.onBack = onBack }
 
     private var selectedMembership: LeagueMembership? {
         leagues.first { $0.leagueId == auth.selectedLeagueId } ?? leagues.first
     }
     private var identity: SportIdentity { SportIdentity(selectedMembership?.leagues.sportId) }
+    private var primaryAccent: Color { identity.isFieldhouse ? identity.accent : (identity.isNFL ? .cyan : .yellow) }
+    private var operationalAccent: Color { identity.isFieldhouse ? identity.accent : (identity.isNFL ? .cyan : .green) }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 if identity.isNFL { NflHomeBackdrop(phase: .regularSeason) }
+                else if identity.isFieldhouse { FieldhouseBackdrop(leagueOverride: identity.isNCAAW ? .ncaaw : .ncaam) }
                 else { ProfileShrineBackdrop() }
                 ScrollView {
                     VStack(spacing: 15) {
                         VStack(spacing: 10) {
-                            Text(identity.isNFL ? "PRO FOOTBALL PERSONNEL FILE" : "PLAYER DOSSIER").font(.caption2.weight(.black)).tracking(2.4).foregroundStyle(identity.isNFL ? .cyan : .yellow)
-                            ProfileAvatar(urlString: profile?.avatarURL, name: playerName, size: 104, borderId: profile?.equippedBorderId, accent: identity.isNFL ? .cyan : .green)
+                            Text(identity.isNFL ? "PRO FOOTBALL PERSONNEL FILE" : "PLAYER DOSSIER").font(.caption2.weight(.black)).tracking(2.4).foregroundStyle(primaryAccent)
+                            ProfileAvatar(urlString: profile?.avatarURL, name: playerName, size: 104, borderId: profile?.equippedBorderId, accent: operationalAccent)
                             ProfileRankPlacard(progress: profileRankProgress, isOwner: true, sportId: identity.sportId)
                             Text(playerName).font(.system(size: 32, weight: .black)).fontWidth(.condensed)
+                            if let supporterNumber = profile?.foundingSupporterNumber {
+                                PatreonSupporterStamp(number: supporterNumber)
+                            }
                             HStack(spacing: 7) {
-                                profileTag(roleLabel, color: identity.isNFL ? .blue : .green)
-                                profileTag(conferenceLabel, color: identity.isNFL ? .red : .yellow)
+                                profileTag(roleLabel, color: identity.isNFL ? .blue : operationalAccent)
+                                profileTag(conferenceLabel, color: identity.isNFL ? .red : primaryAccent)
                             }
                             Text(selectedMembership?.leagues.name.uppercased() ?? "NO ACTIVE LEAGUE")
                                 .font(.system(size: 9, weight: .black)).tracking(1.5).foregroundStyle(.white.opacity(0.48))
@@ -5736,7 +7627,7 @@ private struct YouView: View {
                         .frame(maxWidth: .infinity).padding(.vertical, 22)
                         .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 20))
                         .overlay(alignment: .top) { if identity.isNFL { HStack(spacing: 0) { Color.blue; Color.white; Color.red }.frame(height: 3) } }
-                        .overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 20).stroke((identity.isNFL ? Color.cyan : Color.yellow).opacity(0.42)))
+                        .overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 20).stroke(primaryAccent.opacity(0.42)))
 
                             FavoriteTeamShrine(team: favoriteTeam)
                             if let user = auth.user { ProfileArsenalView(userId: user.id, sportId: identity.sportId) }
@@ -5747,7 +7638,7 @@ private struct YouView: View {
                             dossierLabel("SEASON SCORECARDS", detail: "EVERY CERTIFIED WEEK. EVERY PICK. PERMANENT RECEIPTS.")
                             ForEach(regularSeasonScorecards) { scorecard in
                                 NavigationLink { RegularSeasonScorecardView(scorecard: scorecard, sportId: identity.sportId) } label: {
-                                    dossierRow("Week \(scorecard.weekNumber) · \(scorecard.totalPoints) points", "SEASON TOTAL · \(scorecard.seasonTotalAfter)", "checklist.checked", identity.isNFL ? .cyan : .green)
+                                    dossierRow("Week \(scorecard.weekNumber) · \(scorecard.totalPoints) points", "SEASON TOTAL · \(scorecard.seasonTotalAfter)", "checklist.checked", operationalAccent)
                                 }.buttonStyle(.plain)
                             }
                         }
@@ -5755,7 +7646,7 @@ private struct YouView: View {
                             dossierLabel("POSTSEASON SCORECARDS", detail: "EVERY POINT. EVERY WEEK. NO MYSTERY MATH.")
                             ForEach(postseasonScorecards) { scorecard in
                                 NavigationLink { PostseasonScorecardView(scorecard: scorecard, sportId: identity.sportId) } label: {
-                                    dossierRow("Week \(scorecard.weekNumber) · \(scorecard.weeklyTotal) points", scorecard.phase.replacingOccurrences(of: "_", with: " ").uppercased(), "list.clipboard.fill", identity.isNFL ? .cyan : .yellow)
+                                    dossierRow("Week \(scorecard.weekNumber) · \(scorecard.weeklyTotal) points", scorecard.phase.replacingOccurrences(of: "_", with: " ").uppercased(), "list.clipboard.fill", primaryAccent)
                                 }.buttonStyle(.plain)
                             }
                         }
@@ -5767,6 +7658,7 @@ private struct YouView: View {
                                 perfectWeeks: membership.perfectWeeks,
                                 bestBetHits: membership.bestBetHits, bestBetTotal: membership.bestBetTotal,
                                 propHits: membership.propHits, propTotal: membership.propTotal,
+                                crownCount: weeklyHonorCounts.crowns, shameCount: weeklyHonorCounts.shames,
                                 sportId: identity.sportId
                             )
                             if let user = auth.user, let me = leagueStandings.first(where: { $0.userId == user.id }) {
@@ -5776,10 +7668,18 @@ private struct YouView: View {
                             }
                         }
 
-                        dossierLabel("CHEEVO CABINET", detail: displayAchievements.isEmpty ? identity.emptyCabinet : "PERMANENT EVIDENCE OF QUESTIONABLE EXCELLENCE")
-                        if displayAchievements.isEmpty {
+                        Button { withAnimation(.snappy) { earnedSwagExpanded.toggle() } } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("EARNED SWAG").font(.caption.weight(.black)).tracking(1.7)
+                                    Text("\(displayAchievements.count) RECEIPT\(displayAchievements.count == 1 ? "" : "S") · \(earnedSwagExpanded ? "CLOSE CABINET" : "OPEN CABINET")").font(.system(size: 8, weight: .black)).tracking(0.8).foregroundStyle(.white.opacity(0.5))
+                                }
+                                Spacer(); Image(systemName: earnedSwagExpanded ? "chevron.up" : "chevron.down")
+                            }.foregroundStyle(identity.accent).padding(14).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 14))
+                        }.buttonStyle(.plain)
+                        if earnedSwagExpanded && displayAchievements.isEmpty {
                             HStack(spacing: 12) {
-                                Image(systemName: "lock.shield.fill").font(.title2).foregroundStyle(identity.isNFL ? .cyan : .yellow)
+                                Image(systemName: "lock.shield.fill").font(.title2).foregroundStyle(primaryAccent)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("NO HARDWARE YET").font(.headline.weight(.black))
                                     Text("The season has not started. Fraud remains unconfirmed.").font(.caption).foregroundStyle(.secondary)
@@ -5787,7 +7687,7 @@ private struct YouView: View {
                                 Spacer()
                             }
                             .padding(15).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16)).overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16).stroke((identity.isNFL ? Color.cyan : Color.yellow).opacity(0.28)))
-                        } else {
+                        } else if earnedSwagExpanded {
                             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                                 ForEach(displayAchievements) { achievement in
                                     Button { selectedAchievement = achievement } label: { AchievementArtifactTile(achievement: achievement, sportId: identity.sportId) }
@@ -5820,7 +7720,7 @@ private struct YouView: View {
                         if let membership = selectedMembership, let user = auth.user, membership.isCommissioner(userId: user.id) {
                             dossierLabel("COMMISSIONER VAULT", detail: "CHOOSE THE HARDWARE EVERYONE ELSE HAS TO LIVE WITH")
                             NavigationLink { ChampionshipTrophyPickerView(membership: membership) } label: {
-                                dossierRow(membership.leagues.championshipTrophyId == nil ? "Choose Championship Trophy" : "View Championship Trophy", membership.leagues.championshipTrophyId == nil ? "Six unreasonable options await" : "The season’s hardware is sealed", "trophy.fill", identity.isNFL ? .cyan : .yellow)
+                                dossierRow(membership.leagues.championshipTrophyId == nil ? "Choose Championship Trophy" : "View Championship Trophy", membership.leagues.championshipTrophyId == nil ? "Six unreasonable options await" : "The season’s hardware is sealed", "trophy.fill", primaryAccent)
                             }.buttonStyle(.plain)
                         }
 
@@ -5828,6 +7728,11 @@ private struct YouView: View {
                         NavigationLink { NativeProfileView() } label: {
                             dossierRow("Edit Profile", "Name, photo and public identity", "person.crop.rectangle.fill", .green)
                         }.buttonStyle(.plain)
+                        if PatreonConnectionFeature.shouldShow {
+                            NavigationLink { PatreonConnectionView() } label: {
+                                dossierRow("Connect Patreon", "Verify supporter status without changing the game", "heart.circle.fill", .green)
+                            }.buttonStyle(.plain)
+                        }
 
                         dossierLabel("ROOM ACCESS", detail: "TRANSMISSIONS & RULES OF ENGAGEMENT")
                         NavigationLink { AnnouncementsView() } label: {
@@ -5837,7 +7742,7 @@ private struct YouView: View {
                             dossierRow("Rules of Engagement", "How this beautiful mess scores", "book.closed.fill", .yellow)
                         }.buttonStyle(.plain)
                         NavigationLink { SafetyAndSupportView() } label: {
-                            dossierRow("Privacy & Safety", "Policies, support and account controls", "hand.raised.fill", .green)
+                            dossierRow("Account Settings", "Delete account, privacy and support", "person.crop.circle", .green)
                         }.buttonStyle(.plain)
 
                         if !leagues.isEmpty {
@@ -5854,7 +7759,6 @@ private struct YouView: View {
                     .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 36)
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $selectedAchievement) { achievement in
                 AchievementEvidenceView(achievement: achievement, visual: achievementVisual(for: achievement.code), sportId: identity.sportId)
                     .presentationDetents([.large])
@@ -5864,6 +7768,11 @@ private struct YouView: View {
                 TrophyEvidenceView(trophy: trophy, title: trophyTitle(trophy.trophyType))
                     .presentationDetents([.large])
                     .presentationDragIndicator(.hidden)
+            }
+            .toolbar {
+                if let onBack {
+                    ToolbarItem(placement: .topBarLeading) { RootBackButton(action: onBack) }
+                }
             }
             .task {
                 guard let token = auth.token, let user = auth.user else { return }
@@ -5878,9 +7787,23 @@ private struct YouView: View {
                 if auth.selectedLeagueId == nil, let first = leagues.first { auth.selectLeague(first.leagueId) }
                 favoriteTeam = try? await SupabaseAPI.favoriteTeam(token: token, userId: user.id, sportId: identity.sportId)
                 if let leagueId = (leagues.first { $0.leagueId == auth.selectedLeagueId } ?? leagues.first)?.leagueId {
-                    leagueStandings = (try? await SupabaseAPI.standings(token: token, leagueId: leagueId)) ?? []
-                    regularSeasonScorecards = (try? await SupabaseAPI.regularSeasonScorecards(token: token, leagueId: leagueId, userId: user.id)) ?? []
-                    postseasonScorecards = (try? await SupabaseAPI.postseasonScorecards(token: token, leagueId: leagueId, seasonKey: Calendar.current.component(.year, from: Date()), userId: user.id)) ?? []
+                    let activeMembership = leagues.first { $0.leagueId == leagueId }
+                    async let loadedStandings = SupabaseAPI.standings(token: token, leagueId: leagueId)
+                    async let loadedRegularScorecards = SupabaseAPI.regularSeasonScorecards(token: token, leagueId: leagueId, userId: user.id)
+                    async let loadedPostseasonScorecards = SupabaseAPI.postseasonScorecards(token: token, leagueId: leagueId, seasonKey: Calendar.current.component(.year, from: Date()), userId: user.id)
+                    async let loadedEditions = SupabaseAPI.gazetteEditions(token: token, leagueId: leagueId)
+                    leagueStandings = (try? await loadedStandings) ?? []
+                    regularSeasonScorecards = (try? await loadedRegularScorecards) ?? []
+                    postseasonScorecards = (try? await loadedPostseasonScorecards) ?? []
+                    weeklyHonorCounts = WeeklyHonorCounts.resolve(editions: (try? await loadedEditions) ?? [], playerName: playerName)
+                    if let activeMembership {
+                        async let loadedCard = SupabaseAPI.weekCard(token: token, leagueId: leagueId, weekNumber: activeMembership.leagues.currentWeek)
+                        async let loadedSubmissions = SupabaseAPI.weekSubmittedUserIds(token: token, leagueId: leagueId, weekNumber: activeMembership.leagues.currentWeek)
+                        async let loadedCrystalBall = SupabaseAPI.crystalBallPick(token: token, leagueId: leagueId, userId: user.id)
+                        activeWeekCard = try? await loadedCard
+                        submittedUserIds = (try? await loadedSubmissions) ?? []
+                        crystalBallPick = try? await loadedCrystalBall
+                    }
                 }
             }
         }
@@ -5978,16 +7901,28 @@ private struct YouView: View {
             .padding(15).background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 17)).overlay(alignment: .leading) { Rectangle().fill(displayColor).frame(width: 3).padding(.vertical, 9) }.overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 17).stroke(displayColor.opacity(0.25)))
     }
     private func trophyRow(_ trophy: ProfileTrophy) -> some View {
-        let isShame = trophy.trophyType == "toilet_bowl"
         return HStack(spacing: 13) {
-            Image(systemName: isShame ? "toilet.fill" : "trophy.fill").font(.title2.weight(.black)).foregroundStyle(isShame ? .brown : (identity.isNFL ? .cyan : .yellow)).frame(width: 42)
+            TrophyRowIcon(trophyType: trophy.trophyType, trophyDesignId: trophy.trophyDesignId, size: 42)
             VStack(alignment: .leading, spacing: 3) { Text(trophyTitle(trophy.trophyType)).font(.headline.weight(.black)); Text(trophy.subtitle ?? "\(String(trophy.seasonYear)) · Permanent record").font(.caption).foregroundStyle(.secondary) }
-            Spacer(); Text(verbatim: String(trophy.seasonYear)).font(.headline.weight(.black)).foregroundStyle(identity.isNFL ? .cyan : .yellow)
+            Spacer(); Text(verbatim: String(trophy.seasonYear)).font(.headline.weight(.black)).foregroundStyle(primaryAccent)
         }
-        .padding(14).background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16)).overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16).stroke((identity.isNFL ? Color.cyan : Color.yellow).opacity(0.24)))
+        .padding(14).background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16)).overlay(RoundedRectangle(cornerRadius: identity.isNFL ? 7 : 16).stroke(primaryAccent.opacity(0.24)))
     }
     private func trophyTitle(_ type: String) -> String {
-        switch type { case "championship": return "LEAGUE CHAMPION"; case "toilet_bowl": return "TOILET BOWL"; case "crystal_ball": return "VILLAGE NERD"; default: return type.replacingOccurrences(of: "_", with: " ").uppercased() }
+        trophyDisplayTitle(type)
+    }
+}
+
+private struct RootBackButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.headline.weight(.black))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Back to Home")
     }
 }
 
@@ -6059,6 +7994,24 @@ func closestRival(for player: Standing, in standings: [Standing]) -> Standing? {
         .first
 }
 
+private struct WeeklyHonorCounts {
+    let crowns: Int
+    let shames: Int
+    static let empty = WeeklyHonorCounts(crowns: 0, shames: 0)
+
+    static func resolve(editions: [GazetteEditionRow], playerName: String) -> WeeklyHonorCounts {
+        let target = normalized(playerName)
+        return WeeklyHonorCounts(
+            crowns: editions.filter { $0.payload.crown?.names?.contains(where: { normalized($0) == target }) == true }.count,
+            shames: editions.filter { $0.payload.shame?.names?.contains(where: { normalized($0) == target }) == true }.count
+        )
+    }
+
+    private static func normalized(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+}
+
 private struct CareerIntelGrid: View {
     let atsCorrect: Int
     let atsTotal: Int
@@ -6069,6 +8022,8 @@ private struct CareerIntelGrid: View {
     let bestBetTotal: Int
     let propHits: Int
     let propTotal: Int
+    var crownCount: Int = 0
+    var shameCount: Int = 0
     let sportId: String
     private var isNFL: Bool { sportId.lowercased() == "nfl" }
 
@@ -6080,6 +8035,8 @@ private struct CareerIntelGrid: View {
             intelCell("\(perfectWeeks)", "PERFECT", isNFL ? .white : .cyan)
             intelCell(accuracy(bestBetHits, bestBetTotal), "BEST BET", isNFL ? .red : .purple)
             intelCell(accuracy(propHits, propTotal), "PROPS", isNFL ? .blue : .pink)
+            intelCell("\(crownCount)", "WEEKLY CROWNS", isNFL ? .cyan : .yellow)
+            intelCell("\(shameCount)", "CROWNS OF SHAME", .red)
         }
     }
 
@@ -6171,7 +8128,7 @@ private struct FavoriteTeamShrine: View {
     }
 }
 
-private struct AchievementVisual {
+struct AchievementVisual {
     let icon: String
     let glyph: String?
     let color: Color
@@ -6273,6 +8230,9 @@ face_of_the_franchise|Face of the Franchise
 gameday_ready|Gameday Ready
 national_nightmare|National Nightmare
 championship_ring|Championship Ring
+three_ring_circus|Three-Ring Circus
+five_star_dynasty|Five-Star Dynasty
+ten_room_terror|Ten-Room Terror
 toilet_crown|Toilet Crown
 season_sovereign|Season Sovereign
 unbreakable|Unbreakable
@@ -6481,8 +8441,10 @@ private extension CheevoDefinition {
     }
 }
 
-private struct CheevoVaultDoor: View {
+struct CheevoVaultDoor: View {
     let earned: [ProfileAchievement]
+    var sportId: String = "cfb"
+    private var accent: Color { SportIdentity(sportId).accent }
     private var earnedIds: Set<String> {
         Set(earned.map { $0.code == "the_creator" ? "the_commissioner" : $0.code })
     }
@@ -6497,7 +8459,7 @@ private struct CheevoVaultDoor: View {
                         .font(.system(size: 8, weight: .black)).tracking(1).foregroundStyle(.white.opacity(0.48))
                 }
                 Spacer()
-                Image(systemName: "chevron.right.circle.fill").font(.title2).foregroundStyle(.yellow)
+                Image(systemName: "chevron.right.circle.fill").font(.title2).foregroundStyle(accent)
             }
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                 ForEach(CheevoRarity.allCases) { rarity in
@@ -6517,13 +8479,14 @@ private struct CheevoVaultDoor: View {
             }
         }
         .padding(15).background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.yellow.opacity(0.3)))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.3)))
     }
 }
 
-private struct CheevoVaultView: View {
+struct CheevoVaultView: View {
     let earned: [ProfileAchievement]
     let sportId: String
+    private var identity: SportIdentity { SportIdentity(sportId) }
     private var earnedIds: Set<String> {
         Set(earned.map { $0.code == "the_creator" ? "the_commissioner" : $0.code })
     }
@@ -6535,7 +8498,7 @@ private struct CheevoVaultView: View {
             ScrollView {
                 VStack(spacing: 15) {
                     VStack(spacing: 5) {
-                        Text("AUTHORIZED PERSONNEL ONLY").font(.system(size: 8, weight: .black)).tracking(2).foregroundStyle(.yellow.opacity(0.74))
+                        Text("AUTHORIZED PERSONNEL ONLY").font(.system(size: 8, weight: .black)).tracking(2).foregroundStyle(identity.accent.opacity(0.74))
                         Text("CHEEVO VAULT").font(.system(size: 30, weight: .black)).fontWidth(.condensed)
                         Text("PICK A RARITY. REVIEW THE EVIDENCE.").font(.system(size: 9, weight: .black)).tracking(1.4).foregroundStyle(.white.opacity(0.48))
                     }.padding(.vertical, 18)
@@ -6750,7 +8713,8 @@ private struct CheevoBriefingView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 22).stroke(visual.color.opacity(0.45), lineWidth: 2))
                         } else {
                             GeneratedCheevoArtifactView(code: definition.id, locked: !isEarned)
-                                .frame(maxWidth: 310, maxHeight: 310)
+                                .frame(maxWidth: 310)
+                                .aspectRatio(1, contentMode: .fit)
                                 .clipShape(RoundedRectangle(cornerRadius: 22))
                                 .overlay(RoundedRectangle(cornerRadius: 22).stroke(visual.color.opacity(0.45), lineWidth: 2))
                         }
@@ -6798,8 +8762,13 @@ private struct CheevoBriefingView: View {
     }
 }
 
-private func trophyArtifactName(for trophy: ProfileTrophy) -> String? {
-    switch trophy.trophyDesignId ?? trophy.trophyType {
+func trophyArtifactName(for trophy: ProfileTrophy) -> String? {
+    trophyArtifactName(trophyDesignId: trophy.trophyDesignId, trophyType: trophy.trophyType)
+}
+
+func trophyArtifactName(trophyDesignId: String?, trophyType: String) -> String? {
+    switch trophyDesignId ?? trophyType {
+    case "all_jokes_aside": return "AllJokesAsideTrophyArtifact"
     case "command_cup", "championship": return "ChampionshipArtifact"
     case "nfc_championship": return "NfcChampionshipArtifact"
     case "afc_championship": return "AfcChampionshipArtifact"
@@ -6814,6 +8783,22 @@ private func trophyArtifactName(for trophy: ProfileTrophy) -> String? {
     case "nfl_two_minute_monument": return "NflTwoMinuteMonumentArtifact"
     case "nfl_iron_end_zone": return "NflIronEndZoneArtifact"
     case "nfl_final_whistle": return "NflFinalWhistleArtifact"
+    case "m-iron-rim": return "FieldhouseMTheIronRim"
+    case "m-net-cutter": return "FieldhouseMTheNetCutter"
+    case "m-hardwood-crown": return "FieldhouseMTheHardwoodCrown"
+    case "m-final-possession": return "FieldhouseMTheFinalPossession"
+    case "m-glass-house": return "FieldhouseMTheGlassHouse"
+    case "m-fieldhouse-cup": return "FieldhouseMTheFieldhouseCup"
+    case "w-pure-game": return "FieldhouseWThePureGame"
+    case "w-extra-pass": return "FieldhouseWTheExtraPass"
+    case "w-94-feet": return "FieldhouseWNinetyFourFeet"
+    case "w-nylon-standard": return "FieldhouseWTheNylonStandard"
+    case "w-forty-minutes": return "FieldhouseWFortyMinutes"
+    case "w-better-bracket": return "FieldhouseWTheBetterBracket"
+    case "fieldhouse-regional-east", "fieldhouse_region_east": return "FieldhouseRegionalEast"
+    case "fieldhouse-regional-west", "fieldhouse_region_west": return "FieldhouseRegionalWest"
+    case "fieldhouse-regional-south", "fieldhouse_region_south": return "FieldhouseRegionalSouth"
+    case "fieldhouse-regional-midwest", "fieldhouse_region_midwest": return "FieldhouseRegionalMidwest"
     case "crystal_ball": return "VillageNerdArtifact"
     case "toilet_bowl": return "ToiletBowlArtifact"
     default: return nil
@@ -6827,6 +8812,10 @@ private func trophyDisplayTitle(_ type: String) -> String {
     case "crystal_ball": return "VILLAGE NERD"
     case "nfc_championship": return "NFC CHAMPIONSHIP"
     case "afc_championship": return "AFC CHAMPIONSHIP"
+    case "fieldhouse_region_east": return "EAST REGIONAL CHAMPION"
+    case "fieldhouse_region_west": return "WEST REGIONAL CHAMPION"
+    case "fieldhouse_region_south": return "SOUTH REGIONAL CHAMPION"
+    case "fieldhouse_region_midwest": return "MIDWEST REGIONAL CHAMPION"
     default: return type.replacingOccurrences(of: "_", with: " ").uppercased()
     }
 }
@@ -6854,6 +8843,7 @@ private func trophyFeaturePriority(_ type: String) -> Int {
     switch type.lowercased() {
     case "championship": return 100
     case "nfc_championship", "afc_championship": return 80
+    case let value where value.hasPrefix("fieldhouse_region_"): return 90
     case let value where value.contains("division"): return 70
     case "crystal_ball": return 60
     case "toilet_bowl": return 50
@@ -6861,7 +8851,7 @@ private func trophyFeaturePriority(_ type: String) -> Int {
     }
 }
 
-private func achievementVisual(for code: String) -> AchievementVisual {
+func achievementVisual(for code: String) -> AchievementVisual {
     switch code.lowercased() {
     case "the_creator": return AchievementVisual(icon: "shield.lefthalf.filled", glyph: "🪖", color: .green)
     case "the_commissioner": return AchievementVisual(icon: "crown.fill", glyph: "👑", color: .yellow)
@@ -6893,6 +8883,9 @@ private func achievementVisual(for code: String) -> AchievementVisual {
     case "grudge_veteran": return AchievementVisual(icon: "doc.text.fill", glyph: "🧾", color: .purple)
     case "dynasty_of_spite": return AchievementVisual(icon: "crown.fill", glyph: "🧬", color: .yellow)
     case "war_room_legend": return AchievementVisual(icon: "trophy.fill", glyph: "🏆", color: .yellow)
+    case "three_ring_circus": return AchievementVisual(icon: "3.circle.fill", glyph: "💍", color: .yellow)
+    case "five_star_dynasty": return AchievementVisual(icon: "star.circle.fill", glyph: "⭐⭐⭐⭐⭐", color: .orange)
+    case "ten_room_terror": return AchievementVisual(icon: "flame.circle.fill", glyph: "🔥", color: .red)
     case "elite_commish": return AchievementVisual(icon: "scalemass.fill", glyph: "⚖️", color: .yellow)
     case "war_room_recruit": return AchievementVisual(icon: "helmet.fill", glyph: "🪖", color: .green)
     case "creator_checked_in": return AchievementVisual(icon: "gift.fill", glyph: "🎁", color: .red)
@@ -7074,7 +9067,7 @@ private func achievementArtifactName(for code: String) -> String? {
     }
 }
 
-private struct AchievementArtifactTile: View {
+struct AchievementArtifactTile: View {
     let achievement: ProfileAchievement
     let sportId: String
     private var visual: AchievementVisual { achievementVisual(for: achievement.code) }
@@ -7151,7 +9144,51 @@ private struct GeneratedCheevoArtifactView: View {
                     .scaledToFill()
                     .saturation(locked ? 0.35 : 1)
                     .opacity(locked ? 0.68 : 1)
-                if locked && rarity != .common {
+                if rarity == .common {
+                    RoundedRectangle(cornerRadius: edge * 0.12)
+                        .fill(
+                            RadialGradient(
+                                colors: [visual.color.opacity(locked ? 0.13 : 0.34), .black.opacity(0.08)],
+                                center: .center,
+                                startRadius: edge * 0.04,
+                                endRadius: edge * 0.48
+                            )
+                        )
+                        .padding(edge * 0.055)
+                    Circle()
+                        .fill(.black.opacity(locked ? 0.72 : 0.60))
+                        .frame(width: edge * 0.58, height: edge * 0.58)
+                        .overlay(
+                            Circle().stroke(
+                                visual.color.opacity(locked ? 0.30 : 0.96),
+                                style: StrokeStyle(lineWidth: max(2, edge * 0.024), dash: locked ? [edge * 0.035, edge * 0.025] : [])
+                            )
+                        )
+                        .shadow(color: visual.color.opacity(locked ? 0.12 : 0.72), radius: edge * 0.09)
+                    AchievementGlyph(visual: visual, size: edge * 0.34)
+                        .saturation(locked ? 0 : 1)
+                        .opacity(locked ? 0.40 : 1)
+                        .shadow(color: visual.color.opacity(locked ? 0 : 0.95), radius: edge * 0.055)
+                    VStack {
+                        HStack {
+                            Text("COMMON // \(code.replacingOccurrences(of: "_", with: " ").uppercased())")
+                                .font(.system(size: max(7, edge * 0.034), weight: .black, design: .monospaced))
+                                .foregroundStyle(visual.color.opacity(locked ? 0.45 : 0.92))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.55)
+                            Spacer()
+                        }
+                        Spacer()
+                        HStack {
+                            Image(systemName: locked ? "lock.fill" : "checkmark.seal.fill")
+                            Text(locked ? "CLASSIFIED" : "PERMANENT RECORD")
+                            Spacer()
+                        }
+                        .font(.system(size: max(7, edge * 0.032), weight: .black, design: .monospaced))
+                        .foregroundStyle(locked ? .white.opacity(0.38) : visual.color.opacity(0.9))
+                    }
+                    .padding(edge * 0.105)
+                } else if locked {
                     Image(systemName: "lock.fill")
                         .font(.system(size: edge * 0.18, weight: .black))
                         .foregroundStyle(.white.opacity(0.72))
@@ -7167,11 +9204,12 @@ private struct GeneratedCheevoArtifactView: View {
                 }
             }
         }
+        .aspectRatio(1, contentMode: .fit)
         .accessibilityHidden(true)
     }
 }
 
-private struct AchievementEvidenceView: View {
+struct AchievementEvidenceView: View {
     @Environment(\.dismiss) private var dismiss
     let achievement: ProfileAchievement
     let visual: AchievementVisual
@@ -7245,7 +9283,7 @@ private struct AchievementEvidenceView: View {
     }
 }
 
-private struct TrophyEvidenceView: View {
+struct TrophyEvidenceView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var auth: AuthStore
     let trophy: ProfileTrophy
@@ -7350,8 +9388,9 @@ private struct TrophyEvidenceView: View {
     }
 }
 
-private struct NativeProfileView: View {
+struct NativeProfileView: View {
     @EnvironmentObject private var auth: AuthStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var displayName = ""
     @State private var originalName = ""
     @State private var loading = true
@@ -7370,13 +9409,34 @@ private struct NativeProfileView: View {
     @State private var savingBirthday = false
     @State private var confirmingBirthday = false
     @State private var favoriteTeamId: String?
+    @State private var notificationsEnabled = false
+    @State private var notificationAuthorizationStatus: UNAuthorizationStatus = .notDetermined
+    @State private var updatingNotifications = false
+    @State private var showNotificationSettingsAlert = false
+    private var isFieldhousePreview: Bool {
+        ProcessInfo.processInfo.arguments.contains("--fieldhouse-preview")
+    }
+    private let fieldhousePreviewUserID = UUID(uuidString: "09544d2b-6eca-4131-a321-c000586c9029")!
     private var identity: SportIdentity {
-        SportIdentity((memberships.first { $0.leagueId == auth.selectedLeagueId } ?? memberships.first)?.leagues.sportId)
+        if isFieldhousePreview {
+            return SportIdentity(ProcessInfo.processInfo.arguments.contains("--fieldhouse-ncaaw") ? "ncaaw" : "ncaam")
+        }
+        return SportIdentity((memberships.first { $0.leagueId == auth.selectedLeagueId } ?? memberships.first)?.leagues.sportId)
     }
 
     private var cleanName: String {
         displayName.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private var notificationDetail: String {
+        if notificationsEnabled {
+            return "On for card openings, lock warnings, results, and commissioner announcements."
+        }
+        if notificationAuthorizationStatus == .denied {
+            return "Off in iPhone Settings. Turn this on to jump directly to Apple’s notification controls."
+        }
+        return "Off. War Room will not schedule reminders or keep this device registered for push alerts."
     }
 
     var body: some View {
@@ -7398,6 +9458,15 @@ private struct NativeProfileView: View {
                     }
                 }
                 .listRowBackground(Color.black.opacity(0.76))
+                Section("PROFILE PHOTO") {
+                    ProfilePhotoManager(
+                        avatarURL: $avatarURL,
+                        displayName: cleanName.isEmpty ? "Player" : cleanName,
+                        borderId: equippedBorderId,
+                        accent: identity.isNFL ? .cyan : .green
+                    )
+                }
+                .listRowBackground(Color.black.opacity(0.80))
                 Section("War Room account name") {
                     if loading {
                         ProgressView("Finding your reputation…")
@@ -7461,12 +9530,43 @@ private struct NativeProfileView: View {
                     }
                 }
                 .listRowBackground(Color.black.opacity(0.80))
+                Section("NOTIFICATIONS") {
+                    Toggle(isOn: Binding(
+                        get: { notificationsEnabled },
+                        set: { enabled in Task { await changeNotifications(enabled: enabled) } }
+                    )) {
+                        Label("War Room alerts", systemImage: notificationsEnabled ? "bell.badge.fill" : "bell.slash.fill")
+                            .font(.headline.weight(.black))
+                    }
+                    .tint(identity.isNFL ? .blue : .green)
+                    .disabled(updatingNotifications)
+
+                    Text(notificationDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if updatingNotifications {
+                        ProgressView("Updating notification status…")
+                    }
+                }
+                .listRowBackground(Color.black.opacity(0.80))
+                Section("MY LEAGUES") {
+                    NavigationLink {
+                        LeagueTrackerSettingsView()
+                    } label: {
+                        Label("League Tracker", systemImage: "list.bullet.rectangle")
+                    }
+                    Text("Hide inactive leagues or turn hidden leagues back on.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Color.black.opacity(0.80))
                 Section("ACTIVE CONSTRUCTION ORDERS") {
                     NavigationLink {
                         ProfileTitlePickerView(
                             name: cleanName, options: availableTitles,
                             selectedTitleId: $equippedTitleId, selectedBorderId: $equippedBorderId,
-                            sportId: identity.sportId
+                            sportId: identity.sportId,
+                            allowsLocalPreview: isFieldhousePreview
                         )
                     } label: {
                         profileLoadoutRow("EQUIPPED TITLE", value: titleName)
@@ -7487,8 +9587,6 @@ private struct NativeProfileView: View {
                     } label: {
                         profileLoadoutRow("AVATAR BORDER", value: borderName)
                     }
-                    Text(avatarURL == nil ? "Portrait upload controls are next on the blueprint." : "Website portrait secured. No re-upload required.")
-                        .font(.caption).foregroundStyle(avatarURL == nil ? Color.secondary : Color.green)
                 }
                 .listRowBackground(Color.black.opacity(0.84))
             }
@@ -7499,16 +9597,43 @@ private struct NativeProfileView: View {
         .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(.dark)
         .task { await load() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await refreshNotificationStatus() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .warRoomProfilePhotoChanged)) { _ in
+            Task { await load() }
+        }
         .alert("Lock this birthday permanently?", isPresented: $confirmingBirthday) {
             Button("Not yet", role: .cancel) {}
             Button("LOCK IT") { Task { await lockBirthday() } }
         } message: {
             Text("Only the month and day are stored. This cannot be changed from the app after you confirm it.")
         }
+        .alert("Notifications are off in iPhone Settings", isPresented: $showNotificationSettingsAlert) {
+            Button("Not now", role: .cancel) {}
+            Button("OPEN SETTINGS") { openNotificationSettings() }
+        } message: {
+            Text("Apple will not let an app reverse a previous denial. Open Settings, tap Notifications, and turn on Allow Notifications for War Room Pick’Em.")
+        }
     }
 
     private func load() async {
-        guard let token = auth.token, let user = auth.user else { return }
+        await refreshNotificationStatus()
+        guard let token = auth.token, let user = auth.user else {
+            if isFieldhousePreview {
+                displayName = "Riley V."
+                originalName = "Riley V."
+                equippedTitleId = UserDefaults.standard.string(forKey: "fieldhouse.preview.equippedTitleId")
+                equippedBorderId = "plain"
+                achievements = [
+                    ProfileAchievement(leagueId: fieldhousePreviewUserID, code: "hot_hand", title: "Hot Hand", flavor: "Caught fire on the weekly card.", earnedAt: "2026-11-09T04:00:00Z"),
+                    ProfileAchievement(leagueId: fieldhousePreviewUserID, code: "best_bet_assassin", title: "Best Bet Assassin", flavor: "Put the extra weight on the right game.", earnedAt: "2026-11-09T04:00:00Z"),
+                    ProfileAchievement(leagueId: fieldhousePreviewUserID, code: "locker_lurker", title: "Locker Lurker", flavor: "Stayed close enough to the room to become evidence.", earnedAt: "2026-11-09T04:00:00Z")
+                ]
+                loading = false
+            }
+            return
+        }
         do {
             async let loadedProfile = SupabaseAPI.profile(token: token, userId: user.id)
             async let loadedAchievements = SupabaseAPI.profileAchievements(token: token, userId: user.id)
@@ -7529,6 +9654,84 @@ private struct NativeProfileView: View {
             errorMessage = error.localizedDescription
         }
         loading = false
+    }
+
+    @MainActor
+    private func refreshNotificationStatus() async {
+        notificationAuthorizationStatus = await WarRoomNotificationCenter.authorizationStatus()
+        notificationsEnabled = WarRoomNotificationCenter.preferenceEnabled
+            && (notificationAuthorizationStatus == .authorized || notificationAuthorizationStatus == .provisional)
+    }
+
+    @MainActor
+    private func changeNotifications(enabled: Bool) async {
+        guard !updatingNotifications else { return }
+        updatingNotifications = true
+        defer { updatingNotifications = false }
+
+        if !enabled {
+            let deviceToken = UserDefaults.standard.string(forKey: WarRoomNotificationCenter.deviceTokenKey)
+            WarRoomNotificationCenter.disable()
+            if let token = auth.token, let user = auth.user, let deviceToken, !deviceToken.isEmpty {
+                try? await SupabaseAPI.unregisterPushDevice(token: token, userId: user.id, deviceToken: deviceToken)
+            }
+            await refreshNotificationStatus()
+            await syncProfileNotificationPreference()
+            return
+        }
+
+        let status = await WarRoomNotificationCenter.authorizationStatus()
+        switch status {
+        case .notDetermined:
+            if await WarRoomNotificationCenter.requestAuthorization() {
+                await registerProfilePushToken()
+            }
+        case .authorized, .provisional:
+            WarRoomNotificationCenter.enableRegistration()
+            await registerProfilePushToken()
+        case .denied:
+            WarRoomNotificationCenter.setPreferenceEnabled(true)
+            showNotificationSettingsAlert = true
+        case .ephemeral:
+            WarRoomNotificationCenter.enableRegistration()
+            await registerProfilePushToken()
+        @unknown default:
+            showNotificationSettingsAlert = true
+        }
+        await refreshNotificationStatus()
+        await syncProfileNotificationPreference()
+    }
+
+    private func registerProfilePushToken() async {
+        guard let token = auth.token, let user = auth.user,
+              let deviceToken = UserDefaults.standard.string(forKey: WarRoomNotificationCenter.deviceTokenKey),
+              !deviceToken.isEmpty else { return }
+        try? await SupabaseAPI.registerPushDevice(
+            token: token,
+            userId: user.id,
+            deviceToken: deviceToken,
+            environment: WarRoomNotificationCenter.pushEnvironment
+        )
+    }
+
+    private func syncProfileNotificationPreference() async {
+        guard let token = auth.token, let user = auth.user else { return }
+        let status = await WarRoomNotificationCenter.authorizationStatus()
+        try? await SupabaseAPI.syncNotificationPreference(
+            token: token,
+            userId: user.id,
+            installationId: WarRoomNotificationCenter.installationId,
+            authorizationStatus: WarRoomNotificationCenter.authorizationStatusName(status),
+            preferenceEnabled: WarRoomNotificationCenter.preferenceEnabled,
+            environment: WarRoomNotificationCenter.pushEnvironment,
+            appBuild: WarRoomNotificationCenter.appBuild
+        )
+    }
+
+    @MainActor
+    private func openNotificationSettings() {
+        guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     private var currentRank: CareerRank {
@@ -7590,7 +9793,8 @@ private struct NativeProfileView: View {
     }
 
     private var availableBorders: [ProfileCosmeticOption] {
-        auth.user.map { ProfileCosmetics.borders(userId: $0.id, earned: achievements) } ?? []
+        let userID = auth.user?.id ?? (isFieldhousePreview ? fieldhousePreviewUserID : nil)
+        return userID.map { ProfileCosmetics.borders(userId: $0, earned: achievements) } ?? []
     }
 
     private var titleName: String { availableTitles.first { $0.id == equippedTitleId }?.name ?? "Name only" }
@@ -7630,6 +9834,7 @@ private struct ProfileTitlePickerView: View {
     @Binding var selectedTitleId: String?
     @Binding var selectedBorderId: String?
     let sportId: String
+    var allowsLocalPreview = false
     @State private var saving = false
     @State private var error: String?
 
@@ -7657,7 +9862,14 @@ private struct ProfileTitlePickerView: View {
     }
 
     private func save(_ id: String?) async {
-        guard let token = auth.token, let user = auth.user else { return }
+        guard let token = auth.token, let user = auth.user else {
+            guard allowsLocalPreview else { return }
+            if let id { UserDefaults.standard.set(id, forKey: "fieldhouse.preview.equippedTitleId") }
+            else { UserDefaults.standard.removeObject(forKey: "fieldhouse.preview.equippedTitleId") }
+            selectedTitleId = id
+            dismiss()
+            return
+        }
         saving = true
         do {
             try await SupabaseAPI.updateProfileCosmetics(token: token, userId: user.id, titleId: id, borderId: selectedBorderId)
@@ -7780,10 +9992,72 @@ private func loadoutBackdrop<Content: View>(sportId: String, @ViewBuilder conten
     }.preferredColorScheme(.dark)
 }
 
+private struct TrophyRowIcon: View {
+    let trophyType: String
+    let trophyDesignId: String?
+    let size: CGFloat
+
+    init(trophyType: String, trophyDesignId: String? = nil, size: CGFloat) {
+        self.trophyType = trophyType
+        self.trophyDesignId = trophyDesignId
+        self.size = size
+    }
+
+    var body: some View {
+        Group {
+            if let artifactName = trophyArtifactName(trophyDesignId: trophyDesignId, trophyType: trophyType) {
+                Image(artifactName).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            } else {
+                Image(systemName: trophyType.lowercased() == "toilet_bowl" ? "toilet.fill" : "trophy.fill")
+                    .resizable().scaledToFit().padding(7)
+                    .foregroundStyle(trophyType.lowercased() == "toilet_bowl" ? .brown : .yellow)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 private enum ProfileLoadoutError: LocalizedError {
     case verification(String)
     var errorDescription: String? {
         switch self { case .verification(let item): return "\(item) save could not be verified." }
+    }
+}
+
+private struct PatreonSupporterStamp: View {
+    let number: Int
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: compact ? 4 : 6) {
+            ZStack {
+                Circle().fill(Color(red: 0.95, green: 0.31, blue: 0.45))
+                Image(systemName: "heart.fill")
+                    .font(.system(size: compact ? 7 : 9, weight: .black))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: compact ? 14 : 18, height: compact ? 14 : 18)
+            Text("PATREON FOUNDER · #\(String(format: "%02d", number))")
+                .font(.system(size: compact ? 7 : 9, weight: .black))
+                .tracking(compact ? 0.55 : 0.9)
+        }
+        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.42))
+        .padding(.horizontal, compact ? 7 : 10)
+        .padding(.vertical, compact ? 4 : 6)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.36, green: 0.04, blue: 0.10).opacity(0.96), .black.opacity(0.92)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: Capsule()
+        )
+        .overlay(Capsule().stroke(Color(red: 0.95, green: 0.31, blue: 0.45).opacity(0.82), lineWidth: 1))
+        .shadow(color: Color(red: 0.95, green: 0.15, blue: 0.30).opacity(0.28), radius: 7)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Patreon founding supporter number \(number)")
     }
 }
 
@@ -7948,16 +10222,20 @@ private struct AvatarLightboxView: View {
     }
 }
 
-private struct HowToPlayView: View {
+struct HowToPlayView: View {
     let sportId: String
-    private var isNFL: Bool { sportId.lowercased() == "nfl" }
-    private var steps: [(String, String, String)] { [
-        ("hand.tap.fill", "Pick a side", "Every game. The fence scores zero."),
-        ("number.circle.fill", "Set confidence", "Use each number once. Higher means louder."),
-        ("star.fill", "Mark one Best Bet", "It doubles the confidence points. Choose bravely or irresponsibly."),
-        ("questionmark.bubble.fill", "Answer the prop", "Free points, assuming you possess foresight."),
-        ("lock.fill", "Lock it in", "You can edit until the first kickoff. Then history gets a pen."),
-    ] }
+    private var identity: SportIdentity { SportIdentity(sportId) }
+    private var isNFL: Bool { identity.isNFL }
+    private var steps: [(String, String, String)] {
+        let close = identity.isFieldhouse ? "first tip" : "first kickoff"
+        return [
+            ("hand.tap.fill", "Pick a side", "Every game. The fence scores zero."),
+            ("number.circle.fill", "Set confidence", "Use each number once. Higher means louder."),
+            ("star.fill", "Mark one Best Bet", "It doubles the confidence points. Choose bravely or irresponsibly."),
+            ("questionmark.bubble.fill", "Answer the prop", "Free points, assuming you possess foresight."),
+            ("lock.fill", "Lock it in", "You can edit until the \(close). Then history gets a pen."),
+        ]
+    }
 
     var body: some View {
         ScrollView {
@@ -7970,16 +10248,25 @@ private struct HowToPlayView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("NFL CAMPAIGN · WEEK 1 THROUGH SUPER BOWL", systemImage: "football.fill")
                             .font(.caption.weight(.black)).tracking(1).foregroundStyle(.cyan)
-                        Text("No preseason. Pick five games each week through Week 18, call the Super Bowl champion in the Crystal Ball, then build all 13 playoff decisions. Two regular-season JDAM support calls can add a 50% catch-up bonus; the postseason JDAM remains the unpredictable full-bracket override.")
+                        Text("No preseason. Pick five games each week through Week 18, call the Super Bowl champion in the Crystal Ball, then build all 13 playoff decisions. Two regular-season JDAM calls can double every point earned on the sealed card; the postseason JDAM remains the unpredictable full-bracket override.")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white.opacity(0.72))
                     }
                     .padding(16).background(.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
                     .overlay(RoundedRectangle(cornerRadius: 16).stroke(.blue.opacity(0.5)))
+                } else if identity.isFieldhouse {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("FIELDHOUSE · TEN-GAME WEEKLY CARD", systemImage: "basketball.fill")
+                            .font(.caption.weight(.black)).tracking(1).foregroundStyle(identity.accent)
+                        Text("Pick ten Division I games against the spread, use confidence 1 through 10 exactly once, call one Best Bet, and answer the weekly prop. Each game becomes public at its own tip time.")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white.opacity(0.72))
+                    }
+                    .padding(16).background(identity.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(identity.accent.opacity(0.5)))
                 }
                 ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
                     HStack(alignment: .top, spacing: 14) {
                         ZStack {
-                            Circle().fill(isNFL ? .cyan : .green)
+                            Circle().fill(identity.isFieldhouse ? identity.accent : (isNFL ? .cyan : .green))
                             Text("\(index + 1)").font(.headline.weight(.black)).foregroundStyle(.black)
                         }
                         .frame(width: 38, height: 38)
@@ -8000,7 +10287,7 @@ private struct HowToPlayView: View {
     }
 }
 
-private struct AnnouncementsView: View {
+struct AnnouncementsView: View {
     @EnvironmentObject private var auth: AuthStore
     @State private var league: LeagueMembership?
     @State private var items: [Announcement] = []
@@ -8118,6 +10405,10 @@ private struct AnnouncementsView: View {
                 userId: user.id,
                 announcementIds: loaded.filter(\.isUnread).map(\.id)
             )
+            for index in items.indices where items[index].isUnread {
+                items[index].announcementReads = [AnnouncementRead(userId: user.id)]
+            }
+            NotificationCenter.default.post(name: .announcementsReadChanged, object: active.leagueId)
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription

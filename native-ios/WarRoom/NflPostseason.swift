@@ -49,12 +49,122 @@ struct NflPostseasonScorecard: Decodable, Sendable {
     let divisionalPoints: Int
     let conferencePoints: Int
     let superBowlPoints: Int
+    let correctPicks: Int
+    let rawPoints: Int
+    let adjustedPoints: Int
     let totalPoints: Int
     let usedJdam: Bool
+    let jdamMultiplier: Double
     enum CodingKeys: String, CodingKey {
         case wildCardPoints = "wild_card_points"; case divisionalPoints = "divisional_points"
         case conferencePoints = "conference_points"; case superBowlPoints = "super_bowl_points"
-        case totalPoints = "total_points"; case usedJdam = "used_jdam"
+        case correctPicks = "correct_picks"; case rawPoints = "raw_points"
+        case adjustedPoints = "adjusted_points"; case totalPoints = "total_points"
+        case usedJdam = "used_jdam"; case jdamMultiplier = "jdam_multiplier"
+    }
+}
+
+struct NflPostseasonFieldStatus: Decodable, Sendable {
+    let seasonStatus: String
+    let activeHumanCount: Int
+    let totalHumanCount: Int
+    let field: String
+    let seed: Int?
+    let divisionSnapshot: String?
+    let regularSeasonPoints: Int?
+
+    var isOfficial: Bool { seasonStatus == "official" }
+
+    enum CodingKeys: String, CodingKey {
+        case seasonStatus = "season_status"
+        case activeHumanCount = "active_human_count"
+        case totalHumanCount = "total_human_count"
+        case field, seed
+        case divisionSnapshot = "division_snapshot"
+        case regularSeasonPoints = "regular_season_points"
+    }
+}
+
+struct NflPostseasonFieldCandidate: Equatable, Sendable {
+    let id: UUID
+    let postseasonPoints: Int
+    let regularSeasonPoints: Int
+}
+
+enum NflPostseasonFieldPolicy {
+    static let minimumActivePlayers = 4
+    static let maximumBerthsPerDivision = 4
+
+    static func berths(activePlayersInDivision count: Int) -> Int {
+        min(maximumBerthsPerDivision, max(0, count) / 2)
+    }
+
+    static func field(divisionRank: Int, activePlayersInDivision count: Int) -> String {
+        let berthCount = berths(activePlayersInDivision: count)
+        guard berthCount > 0, divisionRank > 0, divisionRank <= count else { return "eliminated" }
+        if divisionRank <= berthCount { return "championship" }
+        if divisionRank > count - berthCount { return "toilet" }
+        return "eliminated"
+    }
+
+    /// Final Thirteen points decide the field. Regular-season points are the
+    /// only tiebreaker; an exact remaining tie deliberately returns co-winners.
+    static func winners(from candidates: [NflPostseasonFieldCandidate]) -> [UUID] {
+        guard let bestPostseason = candidates.map(\.postseasonPoints).max() else { return [] }
+        let postseasonLeaders = candidates.filter { $0.postseasonPoints == bestPostseason }
+        guard let bestRegularSeason = postseasonLeaders.map(\.regularSeasonPoints).max() else { return [] }
+        return postseasonLeaders
+            .filter { $0.regularSeasonPoints == bestRegularSeason }
+            .map(\.id)
+            .sorted { $0.uuidString < $1.uuidString }
+    }
+}
+
+enum NflPostseasonHardwareSelector {
+    static func award(
+        from trophies: [ProfileTrophy],
+        leagueID: UUID,
+        seasonKey: Int,
+        userID: UUID
+    ) -> ProfileTrophy? {
+        trophies
+            .filter {
+                $0.leagueId == leagueID
+                    && $0.seasonYear == seasonKey
+                    && $0.winnerUserId == userID
+                    && ["championship", "toilet_bowl"].contains($0.trophyType.lowercased())
+            }
+            .sorted { left, right in
+                let leftPriority = left.trophyType.lowercased() == "championship" ? 0 : 1
+                let rightPriority = right.trophyType.lowercased() == "championship" ? 0 : 1
+                if leftPriority != rightPriority { return leftPriority < rightPriority }
+                return left.awardedAt > right.awardedAt
+            }
+            .first
+    }
+
+    static func presentationKey(for award: ProfileTrophy) -> String {
+        "warroom.nfl-postseason-hardware-presented.\(award.id.uuidString.lowercased())"
+    }
+
+    static func title(for award: ProfileTrophy) -> String {
+        award.trophyType.lowercased() == "toilet_bowl"
+            ? "NFL TOILET BOWL CHAMPION"
+            : "NFL FINAL THIRTEEN CHAMPION"
+    }
+}
+
+enum NflJdamScoring {
+    static let decisionCount = 13
+    static let successThreshold = 8
+
+    static func multiplier(correctPicks: Int, usedJdam: Bool) -> Double {
+        guard usedJdam else { return 1.0 }
+        return correctPicks >= successThreshold ? 1.5 : 0.5
+    }
+
+    static func adjustedPoints(rawPoints: Int, correctPicks: Int, usedJdam: Bool) -> Int {
+        Int((Double(rawPoints) * multiplier(correctPicks: correctPicks, usedJdam: usedJdam)).rounded())
     }
 }
 

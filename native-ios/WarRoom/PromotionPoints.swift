@@ -6,7 +6,10 @@ enum PromotionPoints {
     }
 
     static func total(for achievements: [ProfileAchievement]) -> Int {
-        // Career unlocks count once even when multiple rooms hold receipts.
+        // Cheevos are career unlocks, not repeatable league currency. The
+        // database historically keys them by league, so the same code can have
+        // more than one receipt when a player competes in several rooms. Keep
+        // those receipts intact, but never let duplicate codes inflate rank.
         Set(achievements.map(\.code)).reduce(0) { $0 + points(for: $1) }
     }
 
@@ -32,6 +35,9 @@ century_club=10
 chalk_eater=10
 chalk_streak=25
 championship_ring=200
+three_ring_circus=50
+five_star_dynasty=100
+ten_room_terror=200
 cheevo_king=25
 clean_sheet=25
 clutch_gene=25
@@ -200,4 +206,90 @@ cfb_bowl_curious=10
 cfb_bowl_bound=10
 worlds_greatest_cavalry_scout=200
 """
+}
+
+enum CompetitiveLeaguePolicy {
+    static let minimumActivePlayers = 4
+    static let minimumLockedCards = 4
+
+    /// Seventy-five percent, rounded up. Integer math keeps the rule identical
+    /// in Swift and Postgres without floating-point drift.
+    static func requiredLockedCards(eligibleCards: Int) -> Int {
+        guard eligibleCards > 0 else { return 0 }
+        return (eligibleCards * 3 + 3) / 4
+    }
+
+    static func playerQualifies(lockedCards: Int, eligibleCards: Int) -> Bool {
+        guard lockedCards >= minimumLockedCards else { return false }
+        return lockedCards >= requiredLockedCards(eligibleCards: eligibleCards)
+    }
+
+    static func isOfficial(activePlayers: Int) -> Bool {
+        activePlayers >= minimumActivePlayers
+    }
+}
+
+struct CompetitiveLeagueBannerCopy: Equatable, Sendable {
+    let title: String
+    let detail: String
+    let isHardwareEligible: Bool
+}
+
+enum CompetitiveLeagueBannerPolicy {
+    static func copy(
+        status: CompetitiveLeagueStatus,
+        seasonIsFrozen: Bool,
+        forceDemo: Bool = false
+    ) -> CompetitiveLeagueBannerCopy {
+        let minimum = status.minimumActivePlayers
+        let active = forceDemo ? 0 : status.activeHumanCount
+        let needed = max(0, minimum - active)
+        let hardwareEligible = !forceDemo && CompetitiveLeaguePolicy.isOfficial(activePlayers: active)
+        let earlySeason = status.maximumEligibleCards < status.minimumLockedCards
+
+        // Before four cards have been scored, nobody can satisfy the permanent
+        // active-player definition yet. Judge the room's current track by its
+        // human roster instead of falsely labeling every legitimate league Demo.
+        if !seasonIsFrozen && earlySeason && !forceDemo {
+            let humans = status.totalHumanCount
+            if humans >= minimum {
+                return CompetitiveLeagueBannerCopy(
+                    title: "HARDWARE TRACK · \(humans) PLAYERS",
+                    detail: "This room clears the four-player floor. Final active status begins after four scored cards; players must lock at least 75% of their eligible season.",
+                    isHardwareEligible: true
+                )
+            }
+
+            let rosterNeeded = max(0, minimum - humans)
+            let noun = rosterNeeded == 1 ? "PLAYER" : "PLAYERS"
+            return CompetitiveLeagueBannerCopy(
+                title: "DEMO TRACK · NEED \(rosterNeeded) MORE \(noun)",
+                detail: "Four human players are required before this room can enter the hardware track. Final active status begins after four scored cards and requires 75% participation.",
+                isHardwareEligible: false
+            )
+        }
+
+        if hardwareEligible {
+            return CompetitiveLeagueBannerCopy(
+                title: seasonIsFrozen
+                    ? "OFFICIAL LEAGUE · PROFILE HARDWARE ENABLED"
+                    : "HARDWARE TRACK · \(active) ACTIVE PLAYERS",
+                detail: seasonIsFrozen
+                    ? "This season cleared the four-active-player requirement and can award permanent profile hardware."
+                    : "Currently on pace for permanent profile hardware. Active players must lock at least 75% of their eligible cards, with a four-card minimum.",
+                isHardwareEligible: true
+            )
+        }
+
+        let noun = needed == 1 ? "PLAYER" : "PLAYERS"
+        return CompetitiveLeagueBannerCopy(
+            title: seasonIsFrozen
+                ? "DEMO LEAGUE · NO PERMANENT HARDWARE"
+                : "DEMO TRACK · NEED \(needed) MORE ACTIVE \(noun)",
+            detail: earlySeason
+                ? "Four active players are required. Active status begins after four scored cards, then requires picks in at least 75% of each player’s eligible season."
+                : "\(active) of \(minimum) active players currently qualify. Existing members can still qualify by locking at least 75% of their eligible cards, with a four-card minimum.",
+            isHardwareEligible: false
+        )
+    }
 }

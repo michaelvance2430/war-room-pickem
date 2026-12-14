@@ -73,10 +73,11 @@ final class AuthStore: ObservableObject {
         clearSession()
     }
 
-    func deleteAccount(password: String) async throws {
-        guard let token else { throw AccountDeletionError.missingSession }
-        try await SupabaseAPI.deleteAccount(token: token, password: password)
+    func deleteAccount() async throws {
+        let token = try await validAccessToken()
+        try await SupabaseAPI.deleteAccount(token: token)
         clearSession()
+        noticeMessage = "Your account has been permanently deleted."
     }
 
     func refreshAccessToken() async throws -> String {

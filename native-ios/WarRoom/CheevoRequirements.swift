@@ -49,7 +49,7 @@ grudge_veteran|Cash a designated rivalry pick in 2 distinct CFB seasons. Multipl
 dynasty_of_spite|Cash a designated rivalry pick in 3 distinct CFB seasons and hit a rivalry Best Bet in at least one of them. Cannot be earned in one season.
 clutch_gene|Hit 7 Best Bets in a season.
 cheevo_king|Have the most achievement points in your league (checked whenever profiles/standings load). Awarded forever.
-let_them_cook|Authorize a regular-season catch-up card (posted favorites, 50% bonus on points earned, 2 per season). Permanent flex.
+let_them_cook|Authorize a regular-season catch-up card (posted favorites, 2x points earned, 2 per season). Permanent flex.
 neighborhood_creeper|Open Deep stats & legacy math on your own profile. One-time permanent. Equip the title if you want the room to know.
 calendar_cosplayer|No spoilers. Dress for the season. Curiosity only.
 egg_anniversary|No spoilers. Curiosity only.
@@ -83,6 +83,9 @@ face_of_the_franchise|Upload a profile photo.
 gameday_ready|Play 3 weeks.
 national_nightmare|Correctly pick the national champion on Crystal Ball (commish crowns the champ).
 championship_ring|Win the league Championship (Trophy Room).
+three_ring_circus|Win three Official league championships. Demo rooms and inactive leagues do not count.
+five_star_dynasty|Win five Official league championships. Demo rooms and inactive leagues do not count.
+ten_room_terror|Win ten Official league championships. Demo rooms and inactive leagues do not count.
 toilet_crown|Win the Toilet Bowl (Trophy Room).
 season_sovereign|Finish #1 overall with at least 10 weeks played (checked on profile/standings load).
 unbreakable|Get 20 correct ATS picks in a row (hot week streak).

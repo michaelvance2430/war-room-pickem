@@ -32,8 +32,13 @@ enum LegacyCareerRecords {
     ]
 
     static func achievements(for userId: UUID, merging live: [ProfileAchievement]) -> [ProfileAchievement] {
-        var result = live
-        let known = Set(live.map(\.code))
+        // A code is one career unlock even when old league-scoped rows contain
+        // several receipts for it. Preserve the newest receipt for display.
+        var seen = Set<String>()
+        var result = live.sorted { $0.earnedAt > $1.earnedAt }.filter {
+            seen.insert($0.code).inserted
+        }
+        let known = Set(result.map(\.code))
         result.append(contentsOf: (cheevosByUser[userId] ?? []).filter { !known.contains($0.code) })
         return result.sorted { $0.earnedAt > $1.earnedAt }
     }
@@ -47,10 +52,12 @@ enum LegacyCareerRecords {
     static func trophies(for userId: UUID, merging live: [ProfileTrophy]) -> [ProfileTrophy] {
         var seen = Set<String>()
         var result = live.filter { trophy in
-            let key = "\(trophy.winnerUserId?.uuidString.lowercased() ?? userId.uuidString.lowercased())|\(trophy.seasonYear)|\(trophy.trophyType.lowercased())"
+            let key = "\(trophy.leagueId.uuidString.lowercased())|\(trophy.winnerUserId?.uuidString.lowercased() ?? userId.uuidString.lowercased())|\(trophy.seasonYear)|\(trophy.trophyType.lowercased())"
             return seen.insert(key).inserted
         }
         let seeds = legacyTrophies.filter { $0.winnerUserId == userId }
+        // A live row replaces the old archive seed even though the archive used
+        // a synthetic league ID. Live rows from two real leagues remain distinct.
         for trophy in seeds where !result.contains(where: { $0.seasonYear == trophy.seasonYear && $0.trophyType == trophy.trophyType }) {
             result.append(trophy)
         }

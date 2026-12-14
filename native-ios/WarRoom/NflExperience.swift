@@ -84,21 +84,59 @@ struct NflHomeBackdrop: View {
     let phase: NflSeasonPhase
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(red: 0.015, green: 0.04, blue: 0.11), Color(red: 0.005, green: 0.01, blue: 0.025), Color(red: 0.14, green: 0.008, blue: 0.028)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            GeometryReader { proxy in
-                Path { path in
-                    let band: CGFloat = 76
+        GeometryReader { proxy in
+            ZStack {
+                Color.black
+                Image("LockerTunnel")
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .clipped()
+                    .saturation(0.72)
+                    .contrast(1.16)
+
+                // The tunnel is the physical NFL identity. Broadcast blue and
+                // fourth-quarter red grade it without burying the artwork.
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.005, green: 0.025, blue: 0.075).opacity(0.34),
+                        .black.opacity(0.20),
+                        Color(red: 0.12, green: 0.005, blue: 0.025).opacity(0.36)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                LinearGradient(
+                    colors: [.black.opacity(0.04), .black.opacity(0.24), .black.opacity(0.72)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                RadialGradient(colors: [Color.cyan.opacity(0.14), .clear], center: .topLeading, startRadius: 10, endRadius: 340)
+                RadialGradient(colors: [accent.opacity(0.18), .clear], center: .topTrailing, startRadius: 20, endRadius: 400)
+
+                // Faint broadcast-yardage treatment keeps NFL distinct from
+                // the college-football situation-room skin.
+                fieldOverlay
+                    .opacity(0.82)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+        }
+        .ignoresSafeArea()
+    }
+
+    private var fieldOverlay: some View {
+        GeometryReader { proxy in
+            ZStack {
+                GeometryReader { proxy in
+                    Path { path in
+                        let band: CGFloat = 76
                     stride(from: -proxy.size.height, through: proxy.size.width, by: band).forEach { x in
                         path.move(to: CGPoint(x: x, y: 0))
                         path.addLine(to: CGPoint(x: x + proxy.size.height * 0.33, y: proxy.size.height))
                     }
-                }
-                .stroke(.white.opacity(0.028), lineWidth: 1)
+                    }
+                    .stroke(.white.opacity(0.028), lineWidth: 1)
                 Path { path in
                     let center = proxy.size.width / 2
                     path.move(to: CGPoint(x: center, y: 0))
@@ -106,12 +144,10 @@ struct NflHomeBackdrop: View {
                     for y in stride(from: 80.0, through: proxy.size.height, by: 138.0) {
                         path.move(to: CGPoint(x: center - 9, y: y)); path.addLine(to: CGPoint(x: center + 9, y: y))
                     }
-                }.stroke(.white.opacity(0.045), lineWidth: 1)
+                    }.stroke(.white.opacity(0.045), lineWidth: 1)
+                }
             }
-            RadialGradient(colors: [Color.cyan.opacity(0.16), .clear], center: .topLeading, startRadius: 10, endRadius: 330)
-            RadialGradient(colors: [accent.opacity(0.22), .clear], center: .topTrailing, startRadius: 20, endRadius: 390)
         }
-        .ignoresSafeArea()
     }
 
     private var accent: Color { phase == .regularSeason ? .blue : .red }
@@ -225,7 +261,7 @@ struct NflScoreboardStrip: View {
             Text(value).font(.system(size: 21, weight: .black, design: .rounded)).monospacedDigit().minimumScaleFactor(0.65)
             Text(label).font(.system(size: 7, weight: .black)).tracking(1.1).foregroundStyle(.cyan)
         }
-        .frame(maxWidth: .infinity).padding(.vertical, 11).background(.black.opacity(0.88))
+        .frame(maxWidth: .infinity).padding(.vertical, 11).background(.black.opacity(0.68))
     }
 }
 
@@ -252,7 +288,7 @@ struct NflPrimaryActionCard: View {
             Image(systemName: "chevron.right").font(.caption.weight(.black)).foregroundStyle(urgent ? .red : .cyan)
         }
         .padding(urgent ? 18 : 14)
-        .background(urgent ? Color.red.opacity(pulse ? 0.98 : 0.68) : Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 8))
+        .background(urgent ? Color.red.opacity(pulse ? 0.98 : 0.68) : Color.black.opacity(0.66), in: RoundedRectangle(cornerRadius: 8))
         .overlay(alignment: .leading) { Rectangle().fill(urgent ? .white : .blue).frame(width: urgent ? 8 : 4).padding(.vertical, 8) }
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(urgent ? Color.white.opacity(pulse ? 1 : 0.48) : Color.blue.opacity(0.55), lineWidth: urgent ? (pulse ? 5 : 2) : 1))
         .shadow(color: urgent ? .red.opacity(pulse ? 0.9 : 0.4) : .clear, radius: urgent ? (pulse ? 30 : 14) : 0, y: urgent ? 8 : 0)
@@ -341,5 +377,30 @@ struct NflPickMissionHeader: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(.blue.opacity(0.55)))
+    }
+}
+
+
+/// Validation for the commissioner-entered fallback; calendar end is exclusive.
+enum NFLManualCardPolicy {
+    struct Entry {
+        let away: String
+        let home: String
+        let spread: Double?
+        let kickoff: Date
+    }
+    static func issue(entries: [Entry], source: String, verified: Bool, window: DateInterval?, validTeams: Set<String>, now: Date = Date()) -> String? {
+        guard (5...30).contains(entries.count) else { return "Choose between 5 and 30 games." }
+        guard let window else { return "Refresh the week calendar before continuing." }
+        guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "Enter the source of your lines." }
+        var used = Set<String>()
+        for entry in entries {
+            guard validTeams.contains(entry.away), validTeams.contains(entry.home) else { return "Choose both NFL teams for every game." }
+            guard used.insert(entry.away).inserted, used.insert(entry.home).inserted else { return "Each team can appear only once on the card." }
+            guard let spread = entry.spread, spread.isFinite, spread > 0, spread.truncatingRemainder(dividingBy: 1) == 0.5 else { return "Enter a positive half-point spread for every game." }
+            guard entry.kickoff > now, entry.kickoff >= window.start, entry.kickoff < window.end else { return "Every kickoff must be in this week's date range and still in the future." }
+        }
+        guard verified else { return "Verify the matchups, kickoff times, and lines before continuing." }
+        return nil
     }
 }

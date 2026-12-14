@@ -2,6 +2,35 @@ import Foundation
 import UserNotifications
 import UIKit
 
+struct WarRoomNotificationRoute: Codable, Equatable, Sendable {
+    let destination: String
+    let leagueId: UUID?
+    let week: Int?
+    let kind: String?
+
+    init(destination: String, leagueId: UUID? = nil, week: Int? = nil, kind: String? = nil) {
+        self.destination = destination
+        self.leagueId = leagueId
+        self.week = week
+        self.kind = kind
+    }
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard let destination = userInfo["destination"] as? String else { return nil }
+        self.destination = destination
+        self.leagueId = (userInfo["league_id"] as? String).flatMap(UUID.init(uuidString:))
+        self.kind = userInfo["kind"] as? String
+        if let week = userInfo["week"] as? Int { self.week = week }
+        else if let week = userInfo["week"] as? NSNumber { self.week = week.intValue }
+        else if let week = userInfo["week"] as? String { self.week = Int(week) }
+        else { self.week = nil }
+    }
+
+    var routesToFieldhousePostseasonOverview: Bool {
+        kind == "fieldhouse_selection_sunday" || kind == "fieldhouse_selection_sunday_lock_1h"
+    }
+}
+
 final class WarRoomAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(
         _ application: UIApplication,
@@ -9,8 +38,8 @@ final class WarRoomAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         if let userInfo = launchOptions?[.remoteNotification] as? [AnyHashable: Any],
-           let destination = userInfo["destination"] as? String {
-            WarRoomNotificationCenter.savePendingDestination(destination)
+           let route = WarRoomNotificationRoute(userInfo: userInfo) {
+            WarRoomNotificationCenter.savePendingRoute(route)
         }
         return true
     }
@@ -41,9 +70,9 @@ final class WarRoomAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
-        if let destination = userInfo["destination"] as? String {
-            WarRoomNotificationCenter.savePendingDestination(destination)
-            NotificationCenter.default.post(name: .warRoomNotificationDestination, object: destination)
+        if let route = WarRoomNotificationRoute(userInfo: userInfo) {
+            WarRoomNotificationCenter.savePendingRoute(route)
+            NotificationCenter.default.post(name: .warRoomNotificationDestination, object: route)
         }
         completionHandler()
     }
@@ -57,21 +86,71 @@ extension Notification.Name {
 enum WarRoomNotificationCenter {
     private static let center = UNUserNotificationCenter.current()
     static let deviceTokenKey = "warroom.apns.device-token"
-    static let pendingDestinationKey = "warroom.notification.pending-destination"
+    static let pendingDestinationKey = "warroom.notification.pending-route"
+    static let preferenceEnabledKey = "warroom.notifications.enabled"
+    static let installationIdKey = "warroom.notifications.installation-id"
 
-    static func savePendingDestination(_ destination: String) {
-        UserDefaults.standard.set(destination, forKey: pendingDestinationKey)
+    static var pushEnvironment: String {
+        #if DEBUG
+        "development"
+        #else
+        "production"
+        #endif
+    }
+
+    static var installationId: UUID {
+        if let value = UserDefaults.standard.string(forKey: installationIdKey),
+           let id = UUID(uuidString: value) {
+            return id
+        }
+        let id = UUID()
+        UserDefaults.standard.set(id.uuidString.lowercased(), forKey: installationIdKey)
+        return id
+    }
+
+    static var appBuild: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+    }
+
+    static func authorizationStatusName(_ status: UNAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: "not_determined"
+        case .denied: "denied"
+        case .authorized: "authorized"
+        case .provisional: "provisional"
+        case .ephemeral: "ephemeral"
+        @unknown default: "unknown"
+        }
+    }
+
+    static var preferenceEnabled: Bool {
+        preferenceEnabled(in: .standard)
+    }
+
+    static func preferenceEnabled(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: preferenceEnabledKey) == nil
+            ? true
+            : defaults.bool(forKey: preferenceEnabledKey)
+    }
+
+    static func setPreferenceEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: preferenceEnabledKey)
+    }
+
+    static func savePendingRoute(_ route: WarRoomNotificationRoute) {
+        guard let data = try? JSONEncoder().encode(route) else { return }
+        UserDefaults.standard.set(data, forKey: pendingDestinationKey)
         UserDefaults.standard.synchronize()
     }
 
-    static func takePendingDestination() -> String? {
-        let destination = UserDefaults.standard.string(forKey: pendingDestinationKey)
+    static func takePendingRoute() -> WarRoomNotificationRoute? {
+        let data = UserDefaults.standard.data(forKey: pendingDestinationKey)
         // An empty tombstone is more reliable than removing a key while the app
         // is launching and CFPreferences is synchronizing across processes.
-        UserDefaults.standard.set("", forKey: pendingDestinationKey)
+        UserDefaults.standard.set(Data(), forKey: pendingDestinationKey)
         UserDefaults.standard.synchronize()
-        guard let destination, !destination.isEmpty else { return nil }
-        return destination
+        guard let data, !data.isEmpty else { return nil }
+        return try? JSONDecoder().decode(WarRoomNotificationRoute.self, from: data)
     }
 
     static func authorizationStatus() async -> UNAuthorizationStatus {
@@ -82,11 +161,27 @@ enum WarRoomNotificationCenter {
     static func requestAuthorization() async -> Bool {
         do {
             let authorized = try await center.requestAuthorization(options: [.alert, .badge, .sound])
-            if authorized { UIApplication.shared.registerForRemoteNotifications() }
+            if authorized {
+                setPreferenceEnabled(true)
+                UIApplication.shared.registerForRemoteNotifications()
+            }
             return authorized
         } catch {
             return false
         }
+    }
+
+    @MainActor
+    static func disable() {
+        setPreferenceEnabled(false)
+        center.removeAllPendingNotificationRequests()
+        UIApplication.shared.unregisterForRemoteNotifications()
+    }
+
+    @MainActor
+    static func enableRegistration() {
+        setPreferenceEnabled(true)
+        UIApplication.shared.registerForRemoteNotifications()
     }
 
     static func sync(
@@ -96,6 +191,7 @@ enum WarRoomNotificationCenter {
         card: WeekCard?,
         announcements: [Announcement]
     ) async {
+        guard preferenceEnabled else { return }
         let settings = await center.notificationSettings()
         let authorization = settings.authorizationStatus
         guard authorization == .authorized || authorization == .provisional else { return }

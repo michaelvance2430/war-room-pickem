@@ -1,21 +1,68 @@
 import SwiftUI
 import UIKit
 
+enum DispatchPresentationPolicy {
+    static func seenKey(userId: UUID, leagueId: UUID, editionId: UUID) -> String {
+        "warroom.dispatch.seen.\(userId.uuidString).\(leagueId.uuidString).\(editionId.uuidString)"
+    }
+
+    static func newestUnread(
+        editions: [GazetteEditionRow],
+        userId: UUID,
+        leagueId: UUID,
+        defaults: UserDefaults = .standard
+    ) -> GazetteEditionRow? {
+        guard let newest = editions.first else { return nil }
+        return defaults.bool(forKey: seenKey(userId: userId, leagueId: leagueId, editionId: newest.id)) ? nil : newest
+    }
+
+    static func markSeen(
+        _ edition: GazetteEditionRow,
+        userId: UUID,
+        leagueId: UUID,
+        defaults: UserDefaults = .standard
+    ) {
+        defaults.set(true, forKey: seenKey(userId: userId, leagueId: leagueId, editionId: edition.id))
+    }
+}
+
+enum DispatchPageCatalog {
+    static let names = ["FRONT", "SPORTS", "RIVALRIES", "PROMOTION"]
+}
+
+struct DispatchPromotionStatus: Identifiable {
+    let id: UUID
+    let name: String
+    let progress: CareerRankProgress
+}
+
 struct GazetteView: View {
     @EnvironmentObject private var auth: AuthStore
     let membership: LeagueMembership
+    let initialWeek: Int?
     @State private var editions: [GazetteEditionRow] = []
     @State private var selectedId: UUID?
     @State private var page = 0
     @State private var loading = true
     @State private var errorMessage: String?
     @State private var discoveryMessage: String?
-
+    @State private var sharing = false
+    @State private var shareItems: [Any] = []
+    @State private var promotionStatuses: [DispatchPromotionStatus] = []
+    @State private var memberPoll: CfbPollSnapshot?
     #if DEBUG
     private var isNavigationPreview = false
     #endif
 
-    init(membership: LeagueMembership) { self.membership = membership }
+    private var selected: GazetteEditionRow? {
+        editions.first { $0.id == selectedId } ?? editions.first
+    }
+    private var isNFL: Bool { membership.leagues.sportId.lowercased() == "nfl" }
+
+    init(membership: LeagueMembership, initialWeek: Int? = nil) {
+        self.membership = membership
+        self.initialWeek = initialWeek
+    }
 
     #if DEBUG
     /// Exercises the production reader, artwork, archive picker and page bindings
@@ -31,6 +78,7 @@ struct GazetteView: View {
         "crystal_ball_enabled":true,"regular_season_weeks":\(seasonWeeks),"max_human_members":32}}
         """
         membership = try! JSONDecoder().decode(LeagueMembership.self, from: Data(json.utf8))
+        initialWeek = nil
         isNavigationPreview = true
         let rows = [1, 2, seasonWeeks].map { week in
             let json = """
@@ -48,11 +96,6 @@ struct GazetteView: View {
     }
     #endif
 
-    private var selected: GazetteEditionRow? {
-        editions.first { $0.id == selectedId } ?? editions.first
-    }
-    private var isNFL: Bool { membership.leagues.sportId.lowercased() == "nfl" }
-
     var body: some View {
         ZStack {
             LinearGradient(colors: membership.leagues.sportId.lowercased() == "nfl" ? [.black, Color(red: 0.02, green: 0.09, blue: 0.20), .black] : [.black, Color(red: 0.16, green: 0.015, blue: 0.01), .black], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
@@ -63,17 +106,16 @@ struct GazetteView: View {
                     ScrollView {
                         VStack(spacing: 12) {
                             editionPicker
-                            if membership.leagues.mode == "foundry" && membership.leagues.sportId.lowercased() == "cfb" && edition.weekNumber == 1 {
-                                CinematicDispatchConceptView(page: $page)
-                            } else {
-                                GazettePaperView(
-                                    edition: edition,
-                                    leagueId: membership.leagueId,
-                                    sportId: membership.leagues.sportId,
-                                    regularSeasonWeeks: membership.leagues.regularSeasonWeeks,
-                                    page: $page
-                                )
-                            }
+                            GazettePaperView(
+                                edition: edition,
+                                leagueId: membership.leagueId,
+                                sportId: membership.leagues.sportId,
+                                regularSeasonWeeks: membership.leagues.regularSeasonWeeks,
+                                promotionStatuses: promotionStatuses,
+                                memberPoll: memberPoll,
+                                page: $page
+                            )
+                            dispatchShareButton(edition)
                         }
                         .frame(width: max(0, geometry.size.width - 20))
                         .padding(.horizontal, 10).padding(.bottom, 28)
@@ -89,10 +131,49 @@ struct GazetteView: View {
         .navigationTitle("The Dispatch")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
-        .onChange(of: selectedId) { _, _ in Task { await recordSelectedSecrets() } }
+        .onChange(of: selectedId) { _, _ in Task { await loadSelectedWeekExtras() } }
+        .sheet(isPresented: $sharing) { DispatchActivityView(items: shareItems) }
         .alert("THE PAPER NOTICED", isPresented: Binding(get: { discoveryMessage != nil }, set: { if !$0 { discoveryMessage = nil } })) {
             Button("FILE IT") { discoveryMessage = nil }
         } message: { Text(discoveryMessage ?? "") }
+    }
+
+    private func dispatchShareButton(_ edition: GazetteEditionRow) -> some View {
+        Button {
+            shareItems = renderedDispatchPages(edition)
+            sharing = !shareItems.isEmpty
+        } label: {
+            Label("SHARE ALL 4 PAGES", systemImage: "square.and.arrow.up.fill")
+                .font(.headline.weight(.black))
+                .frame(maxWidth: .infinity)
+                .padding(15)
+                .foregroundStyle(.black)
+                .background(isNFL ? Color.cyan : Color.yellow, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("dispatch.share")
+    }
+
+    @MainActor private func renderedDispatchPages(_ edition: GazetteEditionRow) -> [Any] {
+        let images = DispatchPageCatalog.names.indices.compactMap { pageIndex -> UIImage? in
+            let renderer = ImageRenderer(content:
+                GazettePaperView(
+                    edition: edition,
+                    leagueId: membership.leagueId,
+                    sportId: membership.leagues.sportId,
+                    regularSeasonWeeks: membership.leagues.regularSeasonWeeks,
+                    promotionStatuses: promotionStatuses,
+                    memberPoll: memberPoll,
+                    page: .constant(pageIndex)
+                )
+                .frame(width: 390)
+                .fixedSize(horizontal: false, vertical: true)
+            )
+            renderer.scale = 3
+            return renderer.uiImage
+        }
+        return images.map { $0 as Any }
+            + ["The War Room Dispatch · \(edition.weekLabel) · \(membership.leagues.name)" as Any]
     }
 
     private var editionPicker: some View {
@@ -119,18 +200,65 @@ struct GazetteView: View {
         #endif
         guard let token = auth.token else { return }
         do {
-            editions = try await SupabaseAPI.gazetteEditions(token: token, leagueId: membership.leagueId)
-            selectedId = editions.first?.id
+            async let loadedEditions = SupabaseAPI.gazetteEditions(token: token, leagueId: membership.leagueId)
+            async let loadedStandings = SupabaseAPI.standings(token: token, leagueId: membership.leagueId)
+            editions = try await loadedEditions
+            let standings = (try? await loadedStandings) ?? []
+            promotionStatuses = await promotionStatusRows(token: token, standings: standings)
+            selectedId = editions.first(where: { $0.weekNumber == initialWeek })?.id ?? editions.first?.id
             errorMessage = nil
-            await recordSelectedSecrets()
+            await loadSelectedWeekExtras()
         } catch { errorMessage = error.localizedDescription }
         loading = false
     }
 
-    private func recordSelectedSecrets() async {
+    private func loadSelectedWeekExtras() async {
         #if DEBUG
         if isNavigationPreview { return }
         #endif
+        await recordSelectedSecrets()
+        guard membership.leagues.sportId.lowercased() == "cfb",
+              let token = auth.token,
+              let week = selected?.weekNumber else {
+            memberPoll = nil
+            return
+        }
+        memberPoll = try? await SupabaseAPI.cfbPolls(token: token, leagueId: membership.leagueId, week: week)
+    }
+
+    private func promotionStatusRows(token: String, standings: [Standing]) async -> [DispatchPromotionStatus] {
+        var achievementsByUser: [UUID: [ProfileAchievement]] = [:]
+        await withTaskGroup(of: (UUID, [ProfileAchievement]).self) { group in
+            for player in standings where !player.isBot {
+                group.addTask {
+                    (player.userId, (try? await SupabaseAPI.profileAchievements(token: token, userId: player.userId)) ?? [])
+                }
+            }
+            for await (userId, achievements) in group { achievementsByUser[userId] = achievements }
+        }
+        return standings.filter { !$0.isBot }.map { player in
+            let achievements = achievementsByUser[player.userId] ?? []
+            let creatorPoints = AppIdentity.isCreator(player.userId) && !achievements.contains(where: { $0.code == "the_commissioner" || $0.code == "the_creator" })
+                ? PromotionPoints.points(for: "the_creator") : 0
+            let points = PromotionPoints.total(for: achievements) + creatorPoints
+            let progress = CareerRanks.resolve(
+                points: points,
+                seasons: player.weeksPlayed / 10,
+                sports: 1,
+                minimumRankId: LegacyCareerRecords.minimumRankFloor(for: player.userId, liveFloor: player.profiles?.careerRankFloor)
+            )
+            return DispatchPromotionStatus(id: player.userId, name: player.name, progress: progress)
+        }
+        .sorted {
+            if $0.progress.current.promotionPoints != $1.progress.current.promotionPoints {
+                return $0.progress.current.promotionPoints > $1.progress.current.promotionPoints
+            }
+            if $0.progress.points != $1.progress.points { return $0.progress.points > $1.progress.points }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func recordSelectedSecrets() async {
         guard let token = auth.token, let user = auth.user, let edition = selected else { return }
         if EasterEggEngine.rareGazetteLine(leagueId: membership.leagueId, week: edition.weekNumber) != nil,
            let result = try? await SupabaseAPI.recordEasterEggFind(token: token, discoveryId: "egg_hidden_headline"), result.newFind == true {
@@ -203,8 +331,10 @@ private struct GazettePaperView: View {
     let leagueId: UUID
     let sportId: String
     let regularSeasonWeeks: Int
+    let promotionStatuses: [DispatchPromotionStatus]
+    let memberPoll: CfbPollSnapshot?
     @Binding var page: Int
-    private let pageNames = ["FRONT", "SPORTS", "RIVALRIES", "BACK"]
+    private let pageNames = DispatchPageCatalog.names
     private var payload: GazettePayload { edition.payload }
     private let ink = Color.white
     private let paper = Color(red: 0.035, green: 0.03, blue: 0.025)
@@ -280,6 +410,7 @@ private struct GazettePaperView: View {
                             .background(page == index ? Color.red : .clear)
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Rectangle())
                     .accessibilityIdentifier("dispatch.page.\(index + 1)")
                 }
             }
@@ -314,6 +445,10 @@ private struct GazettePaperView: View {
     }
 
     private var pageTitle: String {
+        if page == 3 { return "PROMOTION STATUS" }
+        if page == 0, payload.chaosDetonation?.names?.isEmpty == false {
+            return "THE \(weaponName) OPTION"
+        }
         let titles = [
             ["THE WEEK DETONATED", "WINNERS, LOSERS & WAR CRIMES", "BEEF SURVEILLANCE", "EVIDENCE LOCKER"],
             ["CROWN UNDER INVESTIGATION", "THE CASUALTY LEDGER", "HOSTILE WITNESSES", "SEIZED PROPERTY"],
@@ -331,6 +466,8 @@ private struct GazettePaperView: View {
     private var blastRadius: Int { max(0, crownPoints - shamePoints) }
 
     private var pageArtwork: String {
+        if page == 3 { return "ProfileShrine" }
+        if page == 0, payload.chaosDetonation?.names?.isEmpty == false { return weaponArtwork }
         if page == 0, let announcement = phaseAnnouncement { return announcement.artwork }
         let rotations = [
             ["SituationRoomBunker", "WarRoomGeneralEpic", "NationalNightmareArtifact", "TheCloserArtifact", "LastOneStandingArtifact", "ChampionshipArtifact"],
@@ -342,8 +479,27 @@ private struct GazettePaperView: View {
         return choices[abs(edition.weekNumber + page * 2) % choices.count]
     }
 
+    private var weaponName: String {
+        if identity.isNFL { return "JDAM" }
+        if sportId.lowercased() == "nhl" { return "AIM-9 SIDEWINDER" }
+        if identity.isFieldhouse { return "HELLFIRE" }
+        return "NUCLEAR"
+    }
+
+    private var weaponArtwork: String {
+        if identity.isNFL { return "JdamStadiumFrontPage" }
+        if sportId.lowercased() == "nhl" { return "HockeyHellfireFrontPage" }
+        if identity.isFieldhouse { return "HellfireArenaFrontPage" }
+        return "NuclearFalloutFrontPage"
+    }
+
+    private var weaponGlyph: String { identity.isNFL ? "⌖" : ((identity.isFieldhouse || sportId.lowercased() == "nhl") ? "🔥" : "☢") }
+
     private var pageArtworkCaption: String {
-        [
+        if page == 3 {
+            return "PERSONNEL FILES UPDATED. NEW AUTHORITY ISSUED WITHOUT EVIDENCE IT WAS A GOOD IDEA."
+        }
+        return [
             "DISPATCH PHOTOGRAPHERS ENTERED THE BLAST ZONE AFTER THE CROWN WAS SECURED.",
             "FORENSIC REVIEW OF THE WEEK'S DAMAGE. SOME DIGNITY COULD NOT BE RECOVERED.",
             "SURVEILLANCE IMAGE FROM THE BEEF DESK. DIPLOMATS WERE NOT CONSULTED.",
@@ -358,7 +514,7 @@ private struct GazettePaperView: View {
             else { frontPage }
         case 1: sportsPage
         case 2: rivalriesPage
-        default: backPage
+        default: promotionPage
         }
     }
 
@@ -413,6 +569,32 @@ private struct GazettePaperView: View {
 
     private var frontPage: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let chaos = payload.chaosDetonation, let names = chaos.names, !names.isEmpty {
+                Text("\(weaponGlyph) \(weaponName) AUTHORIZATION CONFIRMED").font(.system(size: 9, weight: .black)).tracking(1.8).foregroundStyle(.red)
+                Text(chaos.headline ?? "\(names.map { $0.uppercased() }.joined(separator: " · ")) CALLED \(weaponName)")
+                    .font(.system(size: 34, weight: .black, design: .serif)).fontWidth(.condensed).fixedSize(horizontal: false, vertical: true)
+                Text(chaos.deck ?? "Every \(weaponName) authorization is now part of the permanent record.")
+                    .font(.system(size: 16, weight: .bold, design: .serif)).italic().foregroundStyle(.white.opacity(0.76))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(weaponName) ROLL CALL").font(.caption2.weight(.black)).tracking(1.4).foregroundStyle(.red)
+                    ForEach(names, id: \.self) { name in
+                        Text("\(weaponGlyph) \(name.uppercased())").font(.headline.weight(.black))
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.8)).allowsHitTesting(false))
+                Text("THE FALLOUT CONTINUES IN SPORTS.")
+                    .font(.system(size: 8, weight: .black)).tracking(1.25).foregroundStyle(.red)
+            } else {
+                standardFrontPage
+            }
+        }
+    }
+
+    private var standardFrontPage: some View {
+        VStack(alignment: .leading, spacing: 14) {
             Text("CATASTROPHIC VICTORY CONFIRMED").font(.system(size: 9, weight: .black)).tracking(1.8).foregroundStyle(dispatchAccent)
             if let emergency = payload.emergencyProtocol {
                 GazetteBanner(text: "EMERGENCY PROTOCOL · \(emergency.replacingOccurrences(of: "_", with: " ").uppercased())")
@@ -434,6 +616,26 @@ private struct GazettePaperView: View {
     private var sportsPage: some View {
         VStack(alignment: .leading, spacing: 14) {
             GazetteBanner(text: "THE NUMBERS HAVE BEEN CHECKED. FEELINGS HAVE NOT.")
+            if let poll = memberPoll, poll.revealed, !poll.memberResults.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(poll.official ? "MEMBERS’ TOP 12 · OFFICIAL" : "MEMBERS’ TOP 12 · UNOFFICIAL · \(poll.filedCount) OF 4")
+                        .font(.caption.weight(.black)).tracking(1.2).foregroundStyle(poll.official ? .green : .orange)
+                    ForEach(Array(poll.memberResults.prefix(12))) { row in
+                        HStack(spacing: 8) {
+                            Text("\(row.rank)").font(.caption.weight(.black)).foregroundStyle(.yellow).frame(width: 18)
+                            Text(row.id.uppercased()).font(.caption.weight(.black))
+                            Spacer()
+                            Text("\(row.points) PTS").font(.system(size: 8, weight: .black)).foregroundStyle(.white.opacity(0.58))
+                            if row.firstPlaceVotes > 0 {
+                                Text("\(row.firstPlaceVotes) #1").font(.system(size: 8, weight: .black)).foregroundStyle(.yellow)
+                            }
+                        }
+                    }
+                }
+                .padding(11)
+                .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke((poll.official ? Color.green : Color.orange).opacity(0.65)))
+            }
             Text("OFFICIAL CASUALTY REPORT").font(.caption.weight(.black)).tracking(1.5).foregroundStyle(.red)
             Text("\(shameName) POSTED \(shamePoints) AND TRIGGERED A CONGRESSIONAL INQUIRY")
                 .font(.system(size: 27, weight: .black)).fontWidth(.condensed)
@@ -471,30 +673,48 @@ private struct GazettePaperView: View {
         }
     }
 
-    private var backPage: some View {
+    private var promotionPage: some View {
         VStack(alignment: .leading, spacing: 15) {
-            GazetteBanner(text: "PERSONNEL ORDERS · SEIZED PROPERTY · TERRIBLE OPPORTUNITIES")
-            if let chaos = payload.chaosDetonation { GazetteBrief(kicker: "BUTTON PUSHED", story: chaos, color: .red) }
+            GazetteBanner(text: "PERSONNEL ORDERS · AUTHORITY INCREASED · JUDGMENT UNCHANGED")
             if let orders = payload.promotionOrders, !orders.isEmpty {
-                Text("PROMOTION ORDERS").font(.headline.weight(.black))
+                Text("NEW ORDERS FILED THIS WEEK").font(.headline.weight(.black)).foregroundStyle(dispatchAccent)
                 ForEach(Array(orders.enumerated()), id: \.offset) { _, order in
-                    Text("★ \(order.name ?? "PLAYER") · \(order.from ?? "RANK") → \(order.to ?? "RANK")\n\(order.deck ?? "Orders received.")")
-                        .font(.system(.caption, design: .serif)).fontWeight(.bold)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("★ \(order.name ?? "PLAYER") · \(order.from ?? "RANK") → \(order.to ?? "RANK")")
+                            .font(.subheadline.weight(.black))
+                        Text(order.deck ?? promotionRemark(for: order.to ?? ""))
+                            .font(.system(.caption, design: .serif)).fontWeight(.bold).foregroundStyle(.white.opacity(0.72))
+                    }
+                    .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(dispatchAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(dispatchAccent.opacity(0.65)))
                 }
             }
-            Text("BLACK MARKET / CLASSIFIEDS").font(.headline.weight(.black)).foregroundStyle(.red)
-            ForEach(Array((payload.classifieds ?? ["WANTED: accountability. Last seen before kickoff."]).enumerated()), id: \.offset) { _, item in
-                Text("• \(item)").font(.system(.caption, design: .serif))
+            Text("CURRENT ROOM ROSTER").font(.headline.weight(.black)).foregroundStyle(.red)
+            if promotionStatuses.isEmpty {
+                Text("Personnel records are unavailable. The clerk has been reassigned to a role with fewer buttons.")
+                    .font(.system(.caption, design: .serif)).fontWeight(.bold)
+            } else {
+                ForEach(promotionStatuses) { status in
+                    HStack(alignment: .top, spacing: 10) {
+                        RankInsigniaView(rank: status.progress.current, size: 42)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(status.name.uppercased()) · \(status.progress.current.abbreviation)")
+                                .font(.subheadline.weight(.black))
+                            Text("\(status.progress.points) PP · \(status.progress.next.map { "\(status.progress.pointsToNext) TO \($0.abbreviation)" } ?? "MAXIMUM RANK")")
+                                .font(.system(size: 8, weight: .black)).tracking(0.8).foregroundStyle(dispatchAccent)
+                            Text(promotionRemark(for: status.progress.current.abbreviation))
+                                .font(.system(.caption2, design: .serif)).fontWeight(.semibold).foregroundStyle(.white.opacity(0.62))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(10).background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+                }
             }
-            Text("EDITOR'S NOTICE").font(.headline.weight(.black)).foregroundStyle(dispatchAccent)
-            Text([
-                "No apologies were requested, offered, or legally advisable during the production of this edition.",
-                "This newspaper accepts tips, screenshots, and allegations with strong comedic upside.",
-                "Corrections will be printed when the guilty parties become less guilty. Do not wait up.",
-                "All subjects were given a chance to comment. Their excuses were funnier than our copy.",
-                "The Dispatch regrets nothing and has retained counsel anyway.",
-                "Next week's dignity forecast remains dangerously low."
-            ][storySeed])
+            Text("BOARD FINDING").font(.headline.weight(.black)).foregroundStyle(dispatchAccent)
+            Text(promotionStatuses.contains { $0.progress.current.id != "rank_pfc" }
+                 ? "Several members now outrank their decision-making. The chain of command has been notified and chosen denial."
+                 : "No promotions were authorized. The board found enthusiasm, potential, and no legally defensible reason to add a stripe.")
                 .font(.system(.caption, design: .serif)).fontWeight(.bold)
             Text((payload.printedLine ?? edition.createdAt).uppercased()).font(.system(size: 7, weight: .bold)).tracking(0.7).foregroundStyle(ink.opacity(0.55))
             HStack {
@@ -502,6 +722,22 @@ private struct GazettePaperView: View {
                 Text(String(EasterEggEngine.gazetteSecretLetter(week: edition.weekNumber)))
                     .font(.system(size: 7, weight: .black, design: .monospaced)).foregroundStyle(ink.opacity(0.18))
             }
+        }
+    }
+
+    private func promotionRemark(for abbreviation: String) -> String {
+        switch abbreviation.uppercased() {
+        case "CPL": return "Now officially responsible for people who were not listening anyway."
+        case "SGT": return "Issued a clipboard, a louder voice, and accountability for choices made by adults."
+        case "SSG": return "Promoted into the sacred middle layer where every failure is somehow theirs."
+        case "SFC": return "Senior enough to know better; experienced enough to write the counseling statement."
+        case "MSG": return "Meetings now begin when they arrive and end when everyone stops making excuses."
+        case "1SG": return "The room has acquired a formation, a safety brief, and a 0430 accountability problem."
+        case "SGM", "CSM": return "Strategic guidance delivered at maximum volume from a suspiciously clean desk."
+        case "2LT", "1LT": return "Fresh authority has arrived with a map, a plan, and dangerous confidence in both."
+        case "CPT", "MAJ", "LTC", "COL": return "Promoted to the level where every email is urgent and every meeting creates two more meetings."
+        case "BG", "MG", "LTG", "GEN", "★★★★★": return "The rank is now mostly stars, conference rooms, and plausible deniability."
+        default: return "Still technically junior personnel. The confidence, unfortunately, is already command-grade."
         }
     }
 }

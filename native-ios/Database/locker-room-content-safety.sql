@@ -57,7 +57,7 @@ begin
 
   if not exists (
     select 1
-    from public.league_members lm
+    from public.memberships lm
     where lm.league_id = v_message.league_id
       and lm.user_id = v_reporter
   ) then

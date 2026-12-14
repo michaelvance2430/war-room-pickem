@@ -51,6 +51,46 @@ struct NflExperienceTests {
         #expect(Set(NflBracketEngine.requiredKeys).count == 13)
     }
 
+    @Test func nflPostseasonBerthsComeFromEachDivision() {
+        #expect(NflPostseasonFieldPolicy.berths(activePlayersInDivision: 1) == 0)
+        #expect(NflPostseasonFieldPolicy.berths(activePlayersInDivision: 2) == 1)
+        #expect(NflPostseasonFieldPolicy.berths(activePlayersInDivision: 6) == 3)
+        #expect(NflPostseasonFieldPolicy.berths(activePlayersInDivision: 8) == 4)
+        #expect(NflPostseasonFieldPolicy.berths(activePlayersInDivision: 25) == 4)
+
+        #expect(NflPostseasonFieldPolicy.field(divisionRank: 1, activePlayersInDivision: 8) == "championship")
+        #expect(NflPostseasonFieldPolicy.field(divisionRank: 4, activePlayersInDivision: 8) == "championship")
+        #expect(NflPostseasonFieldPolicy.field(divisionRank: 5, activePlayersInDivision: 8) == "toilet")
+        #expect(NflPostseasonFieldPolicy.field(divisionRank: 8, activePlayersInDivision: 8) == "toilet")
+        #expect(NflPostseasonFieldPolicy.field(divisionRank: 5, activePlayersInDivision: 11) == "eliminated")
+        #expect(NflPostseasonFieldPolicy.field(divisionRank: 7, activePlayersInDivision: 11) == "eliminated")
+        #expect(NflPostseasonFieldPolicy.field(divisionRank: 8, activePlayersInDivision: 11) == "toilet")
+    }
+
+    @Test func finalThirteenPointsWinAndRegularSeasonOnlyBreaksTies() {
+        let first = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let second = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+        let third = UUID(uuidString: "00000000-0000-0000-0000-000000000003")!
+        let candidates = [
+            NflPostseasonFieldCandidate(id: first, postseasonPoints: 20, regularSeasonPoints: 500),
+            NflPostseasonFieldCandidate(id: second, postseasonPoints: 24, regularSeasonPoints: 300),
+            NflPostseasonFieldCandidate(id: third, postseasonPoints: 24, regularSeasonPoints: 290),
+        ]
+        #expect(NflPostseasonFieldPolicy.winners(from: candidates) == [second])
+    }
+
+    @Test func exactFinalThirteenAndRegularSeasonTieCreatesCoChampions() {
+        let first = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let second = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+        let third = UUID(uuidString: "00000000-0000-0000-0000-000000000003")!
+        let candidates = [
+            NflPostseasonFieldCandidate(id: first, postseasonPoints: 24, regularSeasonPoints: 300),
+            NflPostseasonFieldCandidate(id: second, postseasonPoints: 24, regularSeasonPoints: 300),
+            NflPostseasonFieldCandidate(id: third, postseasonPoints: 23, regularSeasonPoints: 600),
+        ]
+        #expect(NflPostseasonFieldPolicy.winners(from: candidates) == [first, second])
+    }
+
     @Test func jdamCompletesAValidBracket() {
         let picks = NflBracketEngine.jdamPicks(teams: field)
         #expect(Set(picks.keys) == Set(NflBracketEngine.requiredKeys))
@@ -74,11 +114,12 @@ struct NflExperienceTests {
         #expect(plan.submissions.first { $0.gameId == games[1].id }?.confidence == 5)
     }
 
-    @Test func leagueInvitationUsesThePermanentAppStoreProductLink() {
-        let message = LeagueInvitation.message(leagueName: "Fourth & Regret", sportId: "nfl", code: "abc123")
-        #expect(message.contains("https://apps.apple.com/app/id6802751064"))
+    @Test func leagueInvitationUsesTheLeagueSpecificUniversalLink() {
+        let url = URL(string: "https://app.war-room-picks.com/invite/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!
+        let message = LeagueInvitation.message(leagueName: "Fourth & Regret", sportId: "nfl", code: "abc123", invitationURL: url)
+        #expect(message.contains(url.absoluteString))
         #expect(message.contains("Invite code: ABC123"))
-        #expect(!message.contains("app.war-room-picks.com"))
+        #expect(!message.contains("https://apps.apple.com/app/id6802751064"))
     }
 
     @Test func divisionalRoundReseedsLowestWildCardSurvivorToOneSeed() {
@@ -100,7 +141,16 @@ struct NflExperienceTests {
         #expect(FoundryLabPolicy.accepts(mode: "foundry", sportId: "nfl", preferredSportId: "nfl"))
         #expect(!FoundryLabPolicy.accepts(mode: "foundry", sportId: "cfb", preferredSportId: "nfl"))
         #expect(!FoundryLabPolicy.accepts(mode: "production", sportId: "nfl", preferredSportId: "nfl"))
-        #expect(WeaponStrikeCatalog.presentation(for: "nfl") == nil)
+    }
+
+    @Test func everyRegularSeasonWeaponUsesItsDedicatedBundledStrikeVideo() throws {
+        #expect(WeaponStrikeCatalog.presentation(for: "nfl")?.resourceName == "nuke-football-2")
+        #expect(["nuke-football-1", "nuke-football-3"].contains(WeaponStrikeCatalog.presentation(for: "cfb")?.resourceName ?? ""))
+        #expect(WeaponStrikeCatalog.presentation(for: "ncaam")?.resourceName == "hellfire-fieldhouse-1")
+        #expect(WeaponStrikeCatalog.presentation(for: "ncaaw")?.resourceName == "hellfire-fieldhouse-ncaaw-1")
+        for resource in ["nuke-football-1", "nuke-football-2", "nuke-football-3", "hellfire-fieldhouse-1", "hellfire-fieldhouse-ncaaw-1"] {
+            #expect(Bundle.main.url(forResource: resource, withExtension: "mp4") != nil)
+        }
     }
 
     @Test func nflIdentityRewritesInheritedCollegeVocabulary() {

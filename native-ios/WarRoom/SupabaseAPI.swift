@@ -28,6 +28,50 @@ struct PlatformStatus: Decodable, Sendable {
     }
 }
 
+struct CompetitiveLeagueQualification: Decodable, Sendable, Equatable {
+    let userId: UUID
+    let eligibleCards: Int
+    let lockedCards: Int
+    let requiredLockedCards: Int
+    let qualifies: Bool
+}
+
+struct CompetitiveLeagueStatus: Decodable, Sendable, Equatable {
+    let leagueId: UUID?
+    let sportId: String
+    let status: String
+    let activeHumanCount: Int
+    let totalHumanCount: Int
+    let minimumActivePlayers: Int
+    let requiredParticipationPercent: Int
+    let minimumLockedCards: Int
+    let qualification: [CompetitiveLeagueQualification]
+
+    var maximumEligibleCards: Int {
+        qualification.map(\.eligibleCards).max() ?? 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case leagueId, sportId, status, activeHumanCount, totalHumanCount
+        case minimumActivePlayers, requiredParticipationPercent, minimumLockedCards
+        case qualification
+    }
+
+    static func foundryDemo(sportId: String) -> CompetitiveLeagueStatus {
+        CompetitiveLeagueStatus(
+            leagueId: nil,
+            sportId: sportId,
+            status: "demo",
+            activeHumanCount: 0,
+            totalHumanCount: 0,
+            minimumActivePlayers: CompetitiveLeaguePolicy.minimumActivePlayers,
+            requiredParticipationPercent: 75,
+            minimumLockedCards: CompetitiveLeaguePolicy.minimumLockedCards,
+            qualification: []
+        )
+    }
+}
+
 struct SignUpResponse: Decodable, Sendable {
     let accessToken: String?
     let refreshToken: String?
@@ -47,6 +91,7 @@ struct Standing: Decodable, Identifiable, Sendable {
     let weeksPlayed: Int
     let displayNameOverride: String?
     let division: String?
+    var fieldhouseRegion: String? = nil
     let profiles: Profile?
     let atsCorrect: Int
     let atsTotal: Int
@@ -59,6 +104,7 @@ struct Standing: Decodable, Identifiable, Sendable {
     let propHits: Int
     let propTotal: Int
     let isBot: Bool
+    var isDeputy: Bool = false
 
     var name: String { displayNameOverride ?? profiles?.displayName ?? "Player" }
 
@@ -70,6 +116,7 @@ struct Standing: Decodable, Identifiable, Sendable {
         case weeksPlayed = "weeks_played"
         case displayNameOverride = "display_name_override"
         case division
+        case fieldhouseRegion = "fieldhouse_region"
         case profiles
         case atsCorrect = "ats_correct"
         case atsTotal = "ats_total"
@@ -82,7 +129,14 @@ struct Standing: Decodable, Identifiable, Sendable {
         case propHits = "prop_hits"
         case propTotal = "prop_total"
         case isBot = "is_bot"
+        case isDeputy = "is_deputy"
     }
+}
+
+struct MemberModerationUpdate: Decodable, Sendable {
+    let ok: Bool
+    let userId: UUID
+    let isDeputy: Bool
 }
 
 struct Profile: Decodable, Sendable {
@@ -96,6 +150,7 @@ struct Profile: Decodable, Sendable {
     let createdAt: String?
     let birthdayMMDD: String?
     let birthdayLockedAt: String?
+    let foundingSupporterNumber: Int?
     enum CodingKeys: String, CodingKey {
         case displayName = "display_name"
         case avatarURL = "avatar_url"
@@ -107,7 +162,56 @@ struct Profile: Decodable, Sendable {
         case createdAt = "created_at"
         case birthdayMMDD = "birthday_mmdd"
         case birthdayLockedAt = "birthday_locked_at"
+        case foundingSupporterNumber = "founding_supporter_number"
     }
+}
+
+struct PatreonConnectionStatus: Decodable, Sendable, Equatable {
+    let connected: Bool
+    let patreonUserId: String?
+    let displayName: String?
+    let avatarURL: String?
+    let membershipStatus: String?
+    let currentlyEntitledAmountCents: Int?
+    let connectedAt: String?
+    let verifiedAt: String?
+    let needsReauthorization: Bool?
+    let foundingSupporterNumber: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case connected
+        case patreonUserId = "patreon_user_id"
+        case displayName = "display_name"
+        case avatarURL = "avatar_url"
+        case membershipStatus = "membership_status"
+        case currentlyEntitledAmountCents = "currently_entitled_amount_cents"
+        case connectedAt = "connected_at"
+        case verifiedAt = "verified_at"
+        case needsReauthorization = "needs_reauthorization"
+        case foundingSupporterNumber = "founding_supporter_number"
+    }
+
+    var badge: String {
+        guard connected else { return "NOT CONNECTED" }
+        if needsReauthorization == true { return "RECONNECT REQUIRED" }
+        switch membershipStatus {
+        case "active_patron": return "ACTIVE SUPPORTER"
+        case "free_member": return "FREE MEMBER"
+        case "declined_patron": return "PAYMENT ISSUE"
+        case "former_patron": return "FORMER SUPPORTER"
+        default: return "ACCOUNT CONNECTED"
+        }
+    }
+
+    var recognitionTitle: String? {
+        guard let foundingSupporterNumber, (1...10).contains(foundingSupporterNumber) else { return nil }
+        return "FOUNDING TEN · #\(String(format: "%02d", foundingSupporterNumber))"
+    }
+}
+
+private struct PatreonConnectionStart: Decodable {
+    let authorizationURL: URL
+    enum CodingKeys: String, CodingKey { case authorizationURL = "authorization_url" }
 }
 
 struct WeaponServiceSummary: Decodable, Sendable {
@@ -137,6 +241,7 @@ struct LeagueMembership: Decodable, Identifiable, Sendable {
     let weeklyPoints: [Int]?
     let weeksPlayed: Int?
     let division: String?
+    var fieldhouseRegion: String? = nil
     let joinedAt: String?
     let atsCorrect: Int
     let atsTotal: Int
@@ -162,6 +267,7 @@ struct LeagueMembership: Decodable, Identifiable, Sendable {
         case weeklyPoints = "weekly_points"
         case weeksPlayed = "weeks_played"
         case division
+        case fieldhouseRegion = "fieldhouse_region"
         case joinedAt = "joined_at"
         case atsCorrect = "ats_correct"
         case atsTotal = "ats_total"
@@ -191,6 +297,7 @@ struct LeagueSummary: Decodable, Sendable {
     let mode: String?
     let regularSeasonWeeks: Int
     let maxHumanMembers: Int
+    let sportSettings: LeagueSportSettings?
     enum CodingKeys: String, CodingKey {
         case name, code
         case sportId = "sport_id"
@@ -201,6 +308,15 @@ struct LeagueSummary: Decodable, Sendable {
         case mode
         case regularSeasonWeeks = "regular_season_weeks"
         case maxHumanMembers = "max_human_members"
+        case sportSettings = "sport_settings"
+    }
+}
+
+struct LeagueSportSettings: Decodable, Sendable {
+    let fieldhouseLeague: String?
+
+    enum CodingKeys: String, CodingKey {
+        case fieldhouseLeague = "fieldhouse_league"
     }
 }
 
@@ -229,6 +345,7 @@ struct CfbPostseasonEntry: Decodable, Sendable {
     let deadHand: Bool
     let bowlLockedAt: String?
     let cfpPicks: [String: String]
+    let cfpTotalPredictions: [String: Int]?
     let cfpLockedAt: String?
     let bowlScore: Int?
     let cfpScore: Int?
@@ -242,6 +359,7 @@ struct CfbPostseasonEntry: Decodable, Sendable {
         case deadHand = "dead_hand"
         case bowlLockedAt = "bowl_locked_at"
         case cfpPicks = "cfp_picks"
+        case cfpTotalPredictions = "cfp_total_predictions"
         case cfpLockedAt = "cfp_locked_at"
         case bowlScore = "bowl_score"
         case cfpScore = "cfp_score"
@@ -364,6 +482,8 @@ struct OddsFeed: Decodable, Sendable {
     let used: String?
     let weekLabel: String?
     let rankLabel: String?
+    let windowStartsAt: String?
+    let windowEndsAt: String?
 }
 
 struct OddsGame: Decodable, Identifiable, Sendable {
@@ -403,6 +523,172 @@ struct FootballTeamScore: Decodable, Sendable {
     let score: String
 }
 
+struct FieldhouseTournamentRecord: Decodable, Sendable {
+    let id: UUID
+    let sportId: String
+    let seasonKey: Int
+    let status: String
+    let firstTipAt: String?
+    enum CodingKeys: String, CodingKey {
+        case id, status
+        case sportId = "sport_id"
+        case seasonKey = "season_key"
+        case firstTipAt = "first_tip_at"
+    }
+}
+
+struct FieldhouseTournamentTeamRecord: Decodable, Sendable {
+    let teamId: String
+    let displayName: String
+    let region: String
+    let seed: Int
+    enum CodingKeys: String, CodingKey {
+        case region, seed
+        case teamId = "team_id"
+        case displayName = "display_name"
+    }
+}
+
+struct FieldhouseTournamentGameRecord: Decodable, Sendable {
+    let gameId: String
+    let roundKey: String
+    let roundOrder: Int
+    let ordinal: Int
+    let region: String?
+    let firstTeamId: String?
+    let secondTeamId: String?
+    let firstSourceGameId: String?
+    let secondSourceGameId: String?
+    let startsAt: String?
+    let winnerTeamId: String?
+    let firstScore: Int?
+    let secondScore: Int?
+    let firstMoneyline: Int?
+    let secondMoneyline: Int?
+    let oddsBookmaker: String?
+    let oddsUpdatedAt: String?
+    enum CodingKeys: String, CodingKey {
+        case ordinal, region
+        case gameId = "game_id"
+        case roundKey = "round_key"
+        case roundOrder = "round_order"
+        case firstTeamId = "first_team_id"
+        case secondTeamId = "second_team_id"
+        case firstSourceGameId = "first_source_game_id"
+        case secondSourceGameId = "second_source_game_id"
+        case startsAt = "starts_at"
+        case winnerTeamId = "winner_team_id"
+        case firstScore = "first_score"
+        case secondScore = "second_score"
+        case firstMoneyline = "first_moneyline"
+        case secondMoneyline = "second_moneyline"
+        case oddsBookmaker = "odds_bookmaker"
+        case oddsUpdatedAt = "odds_updated_at"
+    }
+}
+
+struct FieldhouseRoundEntryRecord: Decodable, Sendable {
+    let roundKey: String
+    let picks: [String: String]
+    let submittedAt: String?
+    let lockedAt: String?
+    let points: Int
+    enum CodingKeys: String, CodingKey {
+        case picks, points
+        case roundKey = "round_key"
+        case submittedAt = "submitted_at"
+        case lockedAt = "locked_at"
+    }
+}
+
+struct FieldhouseRoundSaveResponse: Decodable, Sendable {
+    let ok: Bool
+    let round: String
+    let picks: Int
+}
+
+struct FieldhouseFieldImportResponse: Decodable, Sendable {
+    let ok: Bool
+    let tournamentId: UUID
+    let published: Bool
+    let teams: Int
+    let games: Int
+}
+
+struct FieldhouseScheduleSyncResponse: Decodable, Sendable {
+    let ok: Bool
+    let tournamentId: UUID
+    let updatedGames: Int
+}
+
+struct FieldhouseBracketEntryRecord: Decodable, Sendable {
+    let picks: [String: String]
+    let submittedAt: String?
+    let lockedAt: String?
+    let hellfireUsed: Bool
+    enum CodingKeys: String, CodingKey {
+        case picks
+        case submittedAt = "submitted_at"
+        case lockedAt = "locked_at"
+        case hellfireUsed = "hellfire_used"
+    }
+}
+
+struct FieldhousePostseasonTotalRecord: Codable, Equatable, Identifiable, Sendable {
+    let tournamentId: UUID
+    let leagueId: UUID
+    let userId: UUID
+    let bracketCorrectPicks: Int
+    let bracketRawPoints: Int
+    let bracketAdjustedPoints: Int
+    let roundPoints: Int
+    let totalPoints: Int
+    let updatedAt: String
+
+    var id: UUID { userId }
+
+    enum CodingKeys: String, CodingKey {
+        case tournamentId = "tournament_id"
+        case leagueId = "league_id"
+        case userId = "user_id"
+        case bracketCorrectPicks = "bracket_correct_picks"
+        case bracketRawPoints = "bracket_raw_points"
+        case bracketAdjustedPoints = "bracket_adjusted_points"
+        case roundPoints = "round_points"
+        case totalPoints = "total_points"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct FieldhousePostseasonQualifierRecord: Codable, Equatable, Identifiable, Sendable {
+    let tournamentId: UUID
+    let leagueId: UUID
+    let userId: UUID
+    let fieldhouseRegion: String
+    let path: String
+    let regularRank: Int
+    let regularPoints: Int
+    let frozenAt: String
+
+    var id: UUID { userId }
+
+    enum CodingKeys: String, CodingKey {
+        case tournamentId = "tournament_id"
+        case leagueId = "league_id"
+        case userId = "user_id"
+        case fieldhouseRegion = "fieldhouse_region"
+        case path
+        case regularRank = "regular_rank"
+        case regularPoints = "regular_points"
+        case frozenAt = "frozen_at"
+    }
+}
+
+struct FieldhouseBracketSaveResponse: Decodable, Sendable {
+    let ok: Bool
+    let locked: Bool
+}
+
 enum AppIdentity {
     static let creatorUserIds: Set<UUID> = [UUID(uuidString: "09544d2b-6eca-4131-a321-c000586c9029")!]
     static func isCreator(_ userId: UUID?) -> Bool { userId.map(creatorUserIds.contains) ?? false }
@@ -411,6 +697,7 @@ enum AppIdentity {
 struct WeekCard: Decodable, Identifiable, Sendable {
     let id: UUID
     let weekNumber: Int
+    let cardKind: String?
     let lockTime: String?
     let propQuestion: String?
     let propOptionA: String?
@@ -418,9 +705,32 @@ struct WeekCard: Decodable, Identifiable, Sendable {
     let propPoints: Int
     let cardGames: [CardGame]
 
+    init(
+        id: UUID,
+        weekNumber: Int,
+        cardKind: String? = nil,
+        lockTime: String?,
+        propQuestion: String?,
+        propOptionA: String?,
+        propOptionB: String?,
+        propPoints: Int,
+        cardGames: [CardGame]
+    ) {
+        self.id = id
+        self.weekNumber = weekNumber
+        self.cardKind = cardKind
+        self.lockTime = lockTime
+        self.propQuestion = propQuestion
+        self.propOptionA = propOptionA
+        self.propOptionB = propOptionB
+        self.propPoints = propPoints
+        self.cardGames = cardGames
+    }
+
     enum CodingKeys: String, CodingKey {
         case id
         case weekNumber = "week_number"
+        case cardKind = "card_kind"
         case lockTime = "lock_time"
         case propQuestion = "prop_question"
         case propOptionA = "prop_option_a"
@@ -428,6 +738,53 @@ struct WeekCard: Decodable, Identifiable, Sendable {
         case propPoints = "prop_points"
         case cardGames = "card_games"
     }
+}
+
+struct CfbAPRanking: Decodable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let market: String
+    let rank: Int
+    let points: Int
+    let firstPlaceVotes: Int
+    enum CodingKeys: String, CodingKey {
+        case id, name, market, rank, points
+        case firstPlaceVotes = "fp_votes"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        market = try values.decode(String.self, forKey: .market)
+        rank = try values.decode(Int.self, forKey: .rank)
+        points = try values.decode(Int.self, forKey: .points)
+        firstPlaceVotes = try values.decodeIfPresent(Int.self, forKey: .firstPlaceVotes) ?? 0
+    }
+}
+
+struct CfbPollSnapshot: Decodable, Sendable {
+    let season: Int
+    let pollWeek: Int
+    let roomWeek: Int
+    let pollName: String
+    let effectiveAt: String?
+    let fetchedAt: String
+    let rankings: [CfbAPRanking]
+    let filedCount: Int
+    let official: Bool
+    let revealAt: String
+    let revealed: Bool
+    let ownBallot: [String]
+    let memberResults: [CfbMemberPollRow]
+    let revealedBallots: [CfbRevealedBallot]
+}
+
+struct CfbRevealedBallot: Decodable, Identifiable, Sendable {
+    let voterId: UUID
+    let voterName: String
+    let rankedTeamIds: [String]
+    var id: UUID { voterId }
 }
 
 struct CardGame: Decodable, Identifiable, Sendable {
@@ -438,9 +795,39 @@ struct CardGame: Decodable, Identifiable, Sendable {
     let spread: Double
     let favorite: String
     let startTime: String?
+    var bookmaker: String? = nil
     let awayRank: Int?
     let homeRank: Int?
     let isRivalry: Bool
+    let fieldhouseConference: String?
+
+    init(
+        id: UUID,
+        sortOrder: Int,
+        awayTeam: String,
+        homeTeam: String,
+        spread: Double,
+        favorite: String,
+        startTime: String?,
+        bookmaker: String? = nil,
+        awayRank: Int?,
+        homeRank: Int?,
+        isRivalry: Bool,
+        fieldhouseConference: String? = nil
+    ) {
+        self.id = id
+        self.sortOrder = sortOrder
+        self.awayTeam = awayTeam
+        self.homeTeam = homeTeam
+        self.spread = spread
+        self.favorite = favorite
+        self.startTime = startTime
+        self.bookmaker = bookmaker
+        self.awayRank = awayRank
+        self.homeRank = homeRank
+        self.isRivalry = isRivalry
+        self.fieldhouseConference = fieldhouseConference
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -449,9 +836,11 @@ struct CardGame: Decodable, Identifiable, Sendable {
         case homeTeam = "home_team"
         case spread, favorite
         case startTime = "start_time"
+        case bookmaker
         case awayRank = "away_rank"
         case homeRank = "home_rank"
         case isRivalry = "is_rivalry"
+        case fieldhouseConference = "fieldhouse_conference"
     }
 }
 
@@ -533,6 +922,10 @@ struct PostseasonScorecard: Decodable, Identifiable, Sendable {
     let rankBefore: Int?
     let rankAfter: Int?
     let createdAt: String
+    var weeklyPredictedTotal: Int? = nil
+    var weeklyActualTotal: Int? = nil
+    var tiebreakDistance: Int? = nil
+    var weeklyTiebreakWon: Bool? = nil
     var id: String { "\(leagueId.uuidString)-\(userId.uuidString)-\(seasonKey)-\(weekNumber)" }
     enum CodingKeys: String, CodingKey {
         case phase, components
@@ -540,6 +933,10 @@ struct PostseasonScorecard: Decodable, Identifiable, Sendable {
         case weekNumber = "week_number", weeklyTotal = "weekly_total"
         case seasonTotalBefore = "season_total_before", seasonTotalAfter = "season_total_after"
         case rankBefore = "rank_before", rankAfter = "rank_after", createdAt = "created_at"
+        case weeklyPredictedTotal = "weekly_predicted_total"
+        case weeklyActualTotal = "weekly_actual_total"
+        case tiebreakDistance = "tiebreak_distance"
+        case weeklyTiebreakWon = "weekly_tiebreak_won"
     }
 }
 
@@ -592,6 +989,24 @@ struct BoardPick: Decodable, Identifiable, Sendable {
         case propChoice = "prop_choice"
         case displayName = "display_name"
         case favoriteTeamId = "favorite_team_id"
+        case pickGames = "pick_games"
+    }
+}
+
+struct FieldhouseLiveBoardPick: Decodable, Identifiable, Sendable {
+    let id: UUID
+    let userId: UUID
+    let totalPoints: Int?
+    let propChoice: String?
+    let isHellfire: Bool
+    let pickGames: [PickedGame]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case userId = "user_id"
+        case totalPoints = "total_points"
+        case propChoice = "prop_choice"
+        case isHellfire = "is_hellfire"
         case pickGames = "pick_games"
     }
 }
@@ -655,9 +1070,13 @@ struct CertifiedWeekResult: Decodable, Identifiable, Sendable {
 struct CertifiedGameResult: Decodable, Sendable {
     let cardGameId: UUID
     let winner: String
+    let awayScore: Int?
+    let homeScore: Int?
     enum CodingKeys: String, CodingKey {
         case cardGameId = "card_game_id"
         case winner
+        case awayScore = "away_score"
+        case homeScore = "home_score"
     }
 }
 
@@ -708,9 +1127,19 @@ struct LockerMessage: Decodable, Identifiable, Sendable {
     let body: String
     let createdAt: String
     let profiles: Profile?
-    let lockerMessageReactions: [LockerReaction]
+    var lockerMessageReactions: [LockerReaction]
+
+    var replyToId: UUID? = nil
+    var imagePath: String? = nil
 
     var authorName: String { profiles?.displayName ?? "Player" }
+    var photoPath: String? {
+        let candidate = imagePath ?? (body.hasPrefix("WR_IMG|") ? String(body.dropFirst(7)) : nil)
+        guard let candidate, LockerPhotoPolicy.validPath(candidate, leagueId: leagueId, userId: userId) else { return nil }
+        return candidate
+    }
+    var displayBody: String { body.hasPrefix("WR_IMG|") ? (photoPath == nil ? "Photo unavailable" : "") : (photoPath != nil && body == "Photo" ? "" : body) }
+    var replyPreview: String { displayBody.isEmpty ? "Photo" : displayBody }
 
     enum CodingKeys: String, CodingKey {
         case id, body, profiles
@@ -718,6 +1147,8 @@ struct LockerMessage: Decodable, Identifiable, Sendable {
         case userId = "user_id"
         case createdAt = "created_at"
         case lockerMessageReactions = "locker_message_reactions"
+        case replyToId = "reply_to_id"
+        case imagePath = "image_path"
     }
 }
 
@@ -746,6 +1177,31 @@ struct ProfileAchievement: Decodable, Identifiable, Sendable {
     }
 }
 
+private struct CareerChampionMilestone: Decodable, Sendable {
+    let triggeringLeagueId: UUID
+    let achievementCode: String
+    let title: String
+    let flavor: String
+    let achievedAt: String
+
+    var achievement: ProfileAchievement {
+        ProfileAchievement(
+            leagueId: triggeringLeagueId,
+            code: achievementCode,
+            title: title,
+            flavor: flavor,
+            earnedAt: achievedAt
+        )
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case title, flavor
+        case triggeringLeagueId = "triggering_league_id"
+        case achievementCode = "achievement_code"
+        case achievedAt = "achieved_at"
+    }
+}
+
 struct ProfileTrophy: Decodable, Identifiable, Sendable {
     let id: UUID
     let leagueId: UUID
@@ -766,6 +1222,78 @@ struct ProfileTrophy: Decodable, Identifiable, Sendable {
         case winnerUserId = "winner_user_id"
         case awardedAt = "awarded_at"
         case trophyDesignId = "trophy_design_id"
+    }
+}
+
+struct LeagueSeasonCloseout: Decodable, Identifiable, Sendable {
+    let id: UUID
+    let leagueId: UUID
+    let seasonKey: Int
+    let sportId: String
+    let competitionType: String
+    let nationalChampion: String
+    let leagueChampionId: UUID
+    let leagueChampionIds: [UUID]
+    let closedAt: String
+
+    nonisolated var authoritativeChampionIds: [UUID] {
+        leagueChampionIds.isEmpty ? [leagueChampionId] : leagueChampionIds
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case leagueId = "league_id"
+        case seasonKey = "season_key"
+        case sportId = "sport_id"
+        case competitionType = "competition_type"
+        case nationalChampion = "national_champion"
+        case leagueChampionId = "league_champion_id"
+        case leagueChampionIds = "league_champion_ids"
+        case closedAt = "closed_at"
+    }
+}
+
+struct SportSeasonWindow: Codable, Sendable, Equatable {
+    let sportId: String
+    let seasonKey: Int
+    let firstEventAt: String
+    let seasonEndsAt: String
+    let timingStatus: String
+    let displayLabel: String?
+
+    nonisolated var isEstimated: Bool { timingStatus.lowercased() == "estimated" }
+
+    enum CodingKeys: String, CodingKey {
+        case sportId = "sport_id"
+        case seasonKey = "season_key"
+        case firstEventAt = "first_event_at"
+        case seasonEndsAt = "season_ends_at"
+        case timingStatus = "timing_status"
+        case displayLabel = "display_label"
+    }
+}
+
+struct SportCardWindow: Codable, Sendable, Equatable {
+    let sportId: String
+    let seasonKey: Int
+    let weekNumber: Int
+    let windowStartsAt: String?
+    let windowEndsAt: String?
+    let firstGameAt: String
+    let timingStatus: String
+    let displayLabel: String?
+
+    nonisolated var isEstimated: Bool { timingStatus.lowercased() == "estimated" }
+
+    enum CodingKeys: String, CodingKey {
+        case sportId = "sport_id"
+        case seasonKey = "season_key"
+        case weekNumber = "week_number"
+        case windowStartsAt = "window_starts_at"
+        case windowEndsAt = "window_ends_at"
+        case firstGameAt = "first_game_at"
+        case timingStatus = "timing_status"
+        case displayLabel = "display_label"
     }
 }
 
@@ -797,7 +1325,7 @@ struct Announcement: Decodable, Identifiable, Sendable {
     let body: String
     let createdAt: String
     let profiles: Profile?
-    let announcementReads: [AnnouncementRead]
+    var announcementReads: [AnnouncementRead]
 
     nonisolated var authorName: String { profiles?.displayName ?? "Commissioner" }
     nonisolated var isUnread: Bool { announcementReads.isEmpty }
@@ -825,6 +1353,7 @@ struct GazetteStory: Decodable, Sendable {
 }
 
 struct GazetteWeather: Decodable, Sendable { let kicker: String?; let body: String? }
+private struct DormantLeagueWeekPayload: Decodable, Sendable { let week: Int }
 struct GazetteSideStory: Decodable, Sendable { let kicker: String?; let headline: String?; let body: String? }
 struct GazettePullQuote: Decodable, Sendable { let text: String?; let by: String? }
 struct GazettePromotionOrder: Decodable, Sendable { let name: String?; let from: String?; let to: String?; let deck: String? }
@@ -965,7 +1494,7 @@ enum SupabaseAPI {
     static func leagueMemberships(token: String, userId: UUID, includeFoundry: Bool = false) async throws -> [LeagueMembership] {
         var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/memberships"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "select", value: "league_id,role,is_moderator,is_deputy,total_points,weekly_points,weeks_played,division,joined_at,ats_correct,ats_total,current_streak,best_week,worst_week,perfect_weeks,best_bet_hits,best_bet_total,prop_hits,prop_total,leagues(name,code,sport_id,current_week,regular_season_weeks,commissioner_id,crystal_ball_enabled,championship_trophy_id,mode,max_human_members)"),
+            URLQueryItem(name: "select", value: "league_id,role,is_moderator,is_deputy,total_points,weekly_points,weeks_played,division,fieldhouse_region,joined_at,ats_correct,ats_total,current_streak,best_week,worst_week,perfect_weeks,best_bet_hits,best_bet_total,prop_hits,prop_total,leagues(name,code,sport_id,sport_settings,current_week,regular_season_weeks,commissioner_id,crystal_ball_enabled,championship_trophy_id,mode,max_human_members)"),
             URLQueryItem(name: "user_id", value: "eq.\(userId.uuidString.lowercased())"),
         ]
         var request = URLRequest(url: components.url!)
@@ -985,7 +1514,7 @@ enum SupabaseAPI {
     static func weekCard(token: String, leagueId: UUID, weekNumber: Int) async throws -> WeekCard? {
         var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/week_cards"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "select", value: "id,week_number,lock_time,prop_question,prop_option_a,prop_option_b,prop_points,card_games(id,sort_order,away_team,home_team,spread,favorite,start_time,away_rank,home_rank,is_rivalry)"),
+            URLQueryItem(name: "select", value: "id,week_number,card_kind,lock_time,prop_question,prop_option_a,prop_option_b,prop_points,card_games(id,sort_order,away_team,home_team,spread,favorite,start_time,away_rank,home_rank,is_rivalry,fieldhouse_conference)"),
             URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
             URLQueryItem(name: "week_number", value: "eq.\(weekNumber)"),
             URLQueryItem(name: "card_games.order", value: "sort_order.asc"),
@@ -1009,6 +1538,53 @@ enum SupabaseAPI {
         return try await send(request, as: [PlayerPick].self).first
     }
 
+    static func cfbPolls(token: String, leagueId: UUID, week: Int, rankedTeamIds: [String]? = nil) async throws -> CfbPollSnapshot {
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/cfb-polls"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: Any] = [
+            "action": rankedTeamIds == nil ? "load" : "save",
+            "leagueId": leagueId.uuidString.lowercased(),
+            "week": week,
+            "season": Calendar.current.component(.year, from: Date()),
+        ]
+        if let rankedTeamIds { body["rankedTeamIds"] = rankedTeamIds }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return try await send(request, as: CfbPollSnapshot.self)
+    }
+
+    static func leagueTrackerSettings(token: String) async throws -> [LeagueTrackerSetting] {
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/get_my_league_tracker_settings"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        return try await send(request, as: [LeagueTrackerSetting].self)
+    }
+
+    static func setLeagueTrackerHidden(token: String, userID: UUID, leagueID: UUID, hidden: Bool) async throws {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/league_tracker_preferences"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "on_conflict", value: "user_id,league_id")]
+        var request = authorizedRequest(url: components.url!, token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("resolution=merge-duplicates,return=representation", forHTTPHeaderField: "Prefer")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["user_id": userID.uuidString.lowercased(), "league_id": leagueID.uuidString.lowercased(), "hidden": hidden])
+        struct SavedTrackerPreference: Decodable { let hidden: Bool }
+        let saved = try await send(request, as: [SavedTrackerPreference].self)
+        guard saved.first?.hidden == hidden else { throw RequestError(message: "League visibility was not saved.") }
+    }
+
+    static func myLeaguesWeekResult(token: String, leagueId: UUID, week: Int) async throws -> CertifiedWeekResult? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/week_results"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "id,week_number,prop_result,scored_at,game_results(card_game_id,winner,away_score,home_score)"),
+            URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
+            URLQueryItem(name: "week_number", value: "eq.\(week)"),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [CertifiedWeekResult].self).first
+    }
+
     static func regularSeasonScorecards(token: String, leagueId: UUID, userId: UUID) async throws -> [RegularSeasonScorecard] {
         var pickComponents = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/picks"), resolvingAgainstBaseURL: false)!
         pickComponents.queryItems = [
@@ -1022,14 +1598,14 @@ enum SupabaseAPI {
 
         var resultComponents = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/week_results"), resolvingAgainstBaseURL: false)!
         resultComponents.queryItems = [
-            URLQueryItem(name: "select", value: "id,week_number,prop_result,scored_at,game_results(card_game_id,winner)"),
+            URLQueryItem(name: "select", value: "id,week_number,prop_result,scored_at,game_results(card_game_id,winner,away_score,home_score)"),
             URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
             URLQueryItem(name: "order", value: "week_number.desc"),
         ]
 
         var cardComponents = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/week_cards"), resolvingAgainstBaseURL: false)!
         cardComponents.queryItems = [
-            URLQueryItem(name: "select", value: "id,week_number,lock_time,prop_question,prop_option_a,prop_option_b,prop_points,card_games(id,sort_order,away_team,home_team,spread,favorite,start_time,away_rank,home_rank,is_rivalry)"),
+            URLQueryItem(name: "select", value: "id,week_number,card_kind,lock_time,prop_question,prop_option_a,prop_option_b,prop_points,card_games(id,sort_order,away_team,home_team,spread,favorite,start_time,away_rank,home_rank,is_rivalry,fieldhouse_conference)"),
             URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
             URLQueryItem(name: "card_games.order", value: "sort_order.asc"),
             URLQueryItem(name: "order", value: "week_number.desc"),
@@ -1105,6 +1681,17 @@ enum SupabaseAPI {
             "p_week_number": weekNumber
         ])
         return try await send(request, as: [BoardPick].self)
+    }
+
+    static func fieldhouseLiveBoard(token: String, leagueId: UUID, weekNumber: Int) async throws -> [FieldhouseLiveBoardPick] {
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/get_fieldhouse_live_board"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_league_id": leagueId.uuidString.lowercased(),
+            "p_week_number": weekNumber
+        ])
+        return try await send(request, as: [FieldhouseLiveBoardPick].self)
     }
 
     static func crystalBallPick(token: String, leagueId: UUID, userId: UUID) async throws -> CrystalBallPick? {
@@ -1268,7 +1855,7 @@ enum SupabaseAPI {
         return try await send(request, as: CfbPostseasonEntry.self)
     }
 
-    static func lockCfbPlayoffBracket(token: String, leagueId: UUID, seasonKey: Int, picks: [String: String]) async throws -> CfbPostseasonEntry {
+    static func lockCfbPlayoffBracket(token: String, leagueId: UUID, seasonKey: Int, picks: [String: String], totalPredictions: [String: Int]) async throws -> CfbPostseasonEntry {
         var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/save_cfb_playoff_bracket"), token: token)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1276,6 +1863,7 @@ enum SupabaseAPI {
             "p_league_id": leagueId.uuidString.lowercased(),
             "p_season_key": seasonKey,
             "p_picks": picks,
+            "p_total_predictions": totalPredictions,
         ])
         return try await send(request, as: CfbPostseasonEntry.self)
     }
@@ -1333,8 +1921,33 @@ enum SupabaseAPI {
 
     static func nflPostseasonScorecard(token:String,leagueId:UUID,userId:UUID,seasonKey:Int) async throws -> NflPostseasonScorecard? {
         var components=URLComponents(url:SupabaseConfiguration.baseURL.appending(path:"rest/v1/nfl_postseason_scorecards"),resolvingAgainstBaseURL:false)!
-        components.queryItems=[URLQueryItem(name:"select",value:"wild_card_points,divisional_points,conference_points,super_bowl_points,total_points,used_jdam"),URLQueryItem(name:"league_id",value:"eq.\(leagueId.uuidString.lowercased())"),URLQueryItem(name:"user_id",value:"eq.\(userId.uuidString.lowercased())"),URLQueryItem(name:"season_key",value:"eq.\(seasonKey)"),URLQueryItem(name:"limit",value:"1")]
+        components.queryItems=[URLQueryItem(name:"select",value:"wild_card_points,divisional_points,conference_points,super_bowl_points,correct_picks,raw_points,adjusted_points,total_points,used_jdam,jdam_multiplier"),URLQueryItem(name:"league_id",value:"eq.\(leagueId.uuidString.lowercased())"),URLQueryItem(name:"user_id",value:"eq.\(userId.uuidString.lowercased())"),URLQueryItem(name:"season_key",value:"eq.\(seasonKey)"),URLQueryItem(name:"limit",value:"1")]
         return try await send(authorizedRequest(url:components.url!,token:token),as:[NflPostseasonScorecard].self).first
+    }
+
+    static func nflPostseasonFieldStatus(token: String, leagueId: UUID, userId: UUID, seasonKey: Int) async throws -> NflPostseasonFieldStatus? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/nfl_postseason_field_status"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "season_status,active_human_count,total_human_count,field,seed,division_snapshot,regular_season_points"),
+            URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
+            URLQueryItem(name: "user_id", value: "eq.\(userId.uuidString.lowercased())"),
+            URLQueryItem(name: "season_key", value: "eq.\(seasonKey)"),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [NflPostseasonFieldStatus].self).first
+    }
+
+    static func competitiveLeagueStatus(token: String, leagueId: UUID) async throws -> CompetitiveLeagueStatus {
+        var request = authorizedRequest(
+            url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/league_competitive_status"),
+            token: token
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_league_id": leagueId.uuidString.lowercased()
+        ])
+        return try await send(request, as: CompetitiveLeagueStatus.self)
     }
 
     static func saveCrystalBallPick(token: String, leagueId: UUID, userId: UUID, teamName: String) async throws {
@@ -1365,6 +1978,30 @@ enum SupabaseAPI {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let message = (try? JSONDecoder().decode(APIError.self, from: data).message) ?? "The card refused to publish. Dramatic, but fixable."
+            throw RequestError(message: message)
+        }
+    }
+
+    static func publishFieldhouseChampionshipCard(
+        token: String,
+        leagueId: UUID,
+        weekNumber: Int,
+        games: [[String: Any]]
+    ) async throws {
+        var request = authorizedRequest(
+            url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/publish_fieldhouse_championship_card"),
+            token: token
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_league_id": leagueId.uuidString.lowercased(),
+            "p_week_number": weekNumber,
+            "p_games": games,
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let message = (try? JSONDecoder().decode(APIError.self, from: data).message) ?? "Championship Week refused to publish. Check all four conference games."
             throw RequestError(message: message)
         }
     }
@@ -1554,7 +2191,162 @@ enum SupabaseAPI {
         return try await send(request, as: OddsFeed.self)
     }
 
-    static func footballScores(token: String, leagueId: UUID, sportId: String, daysFrom: Int = 3) async throws -> FootballScoreFeed {
+    static func syncDormantLeagueWeek(token: String, leagueId: UUID) async throws -> Int {
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/sync_dormant_league_week"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["p_league_id": leagueId.uuidString.lowercased()])
+        return try await send(request, as: DormantLeagueWeekPayload.self).week
+    }
+
+    static func fieldhouseOdds(token: String, leagueId: UUID, sportId: String, window: Int) async throws -> OddsFeed {
+        var request = URLRequest(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/fieldhouse-odds"))
+        request.httpMethod = "POST"
+        request.setValue(SupabaseConfiguration.publishableKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "leagueId": leagueId.uuidString.lowercased(),
+            "sport": sportId.lowercased(),
+            "window": window,
+        ])
+        return try await send(request, as: OddsFeed.self)
+    }
+
+    static func fieldhouseOfficialField(token: String, sportId: String, seasonKey: Int) async throws -> FieldhouseOfficialField? {
+        var tournamentComponents = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/fieldhouse_tournaments"), resolvingAgainstBaseURL: false)!
+        tournamentComponents.queryItems = [
+            URLQueryItem(name: "select", value: "id,sport_id,season_key,status,first_tip_at"),
+            URLQueryItem(name: "sport_id", value: "eq.\(sportId.lowercased())"),
+            URLQueryItem(name: "season_key", value: "eq.\(seasonKey)"),
+            URLQueryItem(name: "status", value: "neq.draft"),
+            URLQueryItem(name: "limit", value: "1")
+        ]
+        guard let tournament = try await send(authorizedRequest(url: tournamentComponents.url!, token: token), as: [FieldhouseTournamentRecord].self).first else { return nil }
+
+        var teamComponents = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/fieldhouse_tournament_teams"), resolvingAgainstBaseURL: false)!
+        teamComponents.queryItems = [
+            URLQueryItem(name: "select", value: "team_id,display_name,region,seed"),
+            URLQueryItem(name: "tournament_id", value: "eq.\(tournament.id.uuidString.lowercased())"),
+            URLQueryItem(name: "order", value: "region.asc,seed.asc,team_id.asc")
+        ]
+        var gameComponents = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/fieldhouse_tournament_games"), resolvingAgainstBaseURL: false)!
+        gameComponents.queryItems = [
+            URLQueryItem(name: "select", value: "game_id,round_key,round_order,ordinal,region,first_team_id,second_team_id,first_source_game_id,second_source_game_id,starts_at,winner_team_id,first_score,second_score,first_moneyline,second_moneyline,odds_bookmaker,odds_updated_at"),
+            URLQueryItem(name: "tournament_id", value: "eq.\(tournament.id.uuidString.lowercased())"),
+            URLQueryItem(name: "order", value: "round_order.asc,ordinal.asc")
+        ]
+        let teamURL = teamComponents.url!
+        let gameURL = gameComponents.url!
+        async let teams = send(authorizedRequest(url: teamURL, token: token), as: [FieldhouseTournamentTeamRecord].self)
+        async let games = send(authorizedRequest(url: gameURL, token: token), as: [FieldhouseTournamentGameRecord].self)
+        let loadedTeams = try await teams
+        let loadedGames = try await games
+        guard loadedTeams.count == 76, loadedGames.count == 75 else { throw RequestError(message: "The official Fieldhouse bracket is incomplete.") }
+        return FieldhouseOfficialField(
+            tournamentID: tournament.id, sportID: tournament.sportId, seasonKey: tournament.seasonKey,
+            status: tournament.status, firstTipAt: tournament.firstTipAt,
+            teams: loadedTeams.map { .init(teamID: $0.teamId, displayName: $0.displayName, region: $0.region, seed: $0.seed) },
+            games: loadedGames.map { .init(gameID: $0.gameId, roundKey: $0.roundKey, roundOrder: $0.roundOrder, ordinal: $0.ordinal, region: $0.region, firstTeamID: $0.firstTeamId, secondTeamID: $0.secondTeamId, firstSourceGameID: $0.firstSourceGameId, secondSourceGameID: $0.secondSourceGameId, startsAt: $0.startsAt, winnerTeamID: $0.winnerTeamId, firstScore: $0.firstScore, secondScore: $0.secondScore, firstMoneyline: $0.firstMoneyline, secondMoneyline: $0.secondMoneyline, oddsBookmaker: $0.oddsBookmaker, oddsUpdatedAt: $0.oddsUpdatedAt) }
+        )
+    }
+
+    static func fieldhouseRoundEntries(token: String, tournamentId: UUID, leagueId: UUID, userId: UUID) async throws -> [FieldhouseRoundEntryRecord] {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/fieldhouse_round_entries"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "round_key,picks,submitted_at,locked_at,points"),
+            URLQueryItem(name: "tournament_id", value: "eq.\(tournamentId.uuidString.lowercased())"),
+            URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
+            URLQueryItem(name: "user_id", value: "eq.\(userId.uuidString.lowercased())")
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [FieldhouseRoundEntryRecord].self)
+    }
+
+    static func fieldhouseBracketEntry(token: String, tournamentId: UUID, leagueId: UUID, userId: UUID) async throws -> FieldhouseBracketEntryRecord? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/fieldhouse_bracket_entries"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "picks,submitted_at,locked_at,hellfire_used"),
+            URLQueryItem(name: "tournament_id", value: "eq.\(tournamentId.uuidString.lowercased())"),
+            URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
+            URLQueryItem(name: "user_id", value: "eq.\(userId.uuidString.lowercased())"),
+            URLQueryItem(name: "limit", value: "1")
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [FieldhouseBracketEntryRecord].self).first
+    }
+
+    static func fieldhousePostseasonTotals(token: String, tournamentId: UUID, leagueId: UUID) async throws -> [FieldhousePostseasonTotalRecord] {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/fieldhouse_postseason_totals"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "tournament_id,league_id,user_id,bracket_correct_picks,bracket_raw_points,bracket_adjusted_points,round_points,total_points,updated_at"),
+            URLQueryItem(name: "tournament_id", value: "eq.\(tournamentId.uuidString.lowercased())"),
+            URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
+            URLQueryItem(name: "order", value: "total_points.desc,bracket_adjusted_points.desc,user_id.asc")
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [FieldhousePostseasonTotalRecord].self)
+    }
+
+    static func fieldhousePostseasonQualifier(token: String, tournamentId: UUID, leagueId: UUID, userId: UUID) async throws -> FieldhousePostseasonQualifierRecord? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/fieldhouse_postseason_qualifiers"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "tournament_id,league_id,user_id,fieldhouse_region,path,regular_rank,regular_points,frozen_at"),
+            URLQueryItem(name: "tournament_id", value: "eq.\(tournamentId.uuidString.lowercased())"),
+            URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
+            URLQueryItem(name: "user_id", value: "eq.\(userId.uuidString.lowercased())"),
+            URLQueryItem(name: "limit", value: "1")
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [FieldhousePostseasonQualifierRecord].self).first
+    }
+
+    static func saveFieldhouseBracket(token: String, leagueId: UUID, seasonKey: Int, picks: [String: String], hellfire: Bool) async throws -> FieldhouseBracketSaveResponse {
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/save_fieldhouse_bracket"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_league_id": leagueId.uuidString.lowercased(), "p_season_key": seasonKey,
+            "p_picks": picks, "p_hellfire": hellfire
+        ])
+        return try await send(request, as: FieldhouseBracketSaveResponse.self)
+    }
+
+    static func saveFieldhouseRoundPicks(token: String, leagueId: UUID, seasonKey: Int, roundKey: String, picks: [String: String]) async throws -> FieldhouseRoundSaveResponse {
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/save_fieldhouse_round_picks"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_league_id": leagueId.uuidString.lowercased(), "p_season_key": seasonKey,
+            "p_round_key": roundKey, "p_picks": picks
+        ])
+        return try await send(request, as: FieldhouseRoundSaveResponse.self)
+    }
+
+    static func importFieldhouseOfficialField(token: String, sportId: String, seasonKey: Int, fieldData: Data, publish: Bool) async throws -> FieldhouseFieldImportResponse {
+        let decoded = try JSONSerialization.jsonObject(with: fieldData)
+        guard let field = decoded as? [String: Any] else { throw RequestError(message: "The official field file must contain one JSON object.") }
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/import_fieldhouse_official_field"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_sport_id": sportId.lowercased(), "p_season_key": seasonKey,
+            "p_field": field, "p_publish": publish
+        ])
+        return try await send(request, as: FieldhouseFieldImportResponse.self)
+    }
+
+    static func syncFieldhouseOfficialSchedule(token: String, sportId: String, seasonKey: Int, fieldData: Data) async throws -> FieldhouseScheduleSyncResponse {
+        let decoded = try JSONSerialization.jsonObject(with: fieldData)
+        guard let field = decoded as? [String: Any], let games = field["games"] as? [[String: Any]], games.count == 75 else {
+            throw RequestError(message: "Schedule sync requires the complete generated 75-game field file.")
+        }
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/sync_fieldhouse_official_schedule"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_sport_id": sportId.lowercased(), "p_season_key": seasonKey, "p_games": games
+        ])
+        return try await send(request, as: FieldhouseScheduleSyncResponse.self)
+    }
+
+    static func footballScores(token: String, leagueId: UUID, sportId: String, weekNumber: Int, daysFrom: Int = 3) async throws -> FootballScoreFeed {
         var request = URLRequest(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/football-scores"))
         request.httpMethod = "POST"
         request.setValue(SupabaseConfiguration.publishableKey, forHTTPHeaderField: "apikey")
@@ -1562,7 +2354,8 @@ enum SupabaseAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "leagueId": leagueId.uuidString.lowercased(),
-            "sport": sportId.lowercased() == "nfl" ? "nfl" : "cfb",
+            "sport": ["nfl", "ncaam", "ncaaw"].contains(sportId.lowercased()) ? sportId.lowercased() : "cfb",
+            "week": weekNumber,
             "daysFrom": min(3, max(1, daysFrom)),
         ])
         return try await send(request, as: FootballScoreFeed.self)
@@ -1574,7 +2367,7 @@ enum SupabaseAPI {
         weekNumber: Int,
         picks: [PickSubmission],
         bestBetGameId: UUID,
-        propChoice: String,
+        propChoice: String?,
         isChaos: Bool = false
     ) async throws -> SavedPickResponse {
         var request = authorizedRequest(
@@ -1594,7 +2387,7 @@ enum SupabaseAPI {
                 ]
             },
             "p_best_bet_game_id": bestBetGameId.uuidString.lowercased(),
-            "p_prop_choice": propChoice,
+            "p_prop_choice": propChoice ?? NSNull(),
             "p_is_chaos": isChaos,
         ])
         return try await send(request, as: SavedPickResponse.self)
@@ -1603,7 +2396,7 @@ enum SupabaseAPI {
     static func standings(token: String, leagueId: UUID) async throws -> [Standing] {
         var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/memberships"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "select", value: "id,user_id,total_points,weekly_points,weeks_played,display_name_override,division,ats_correct,ats_total,current_streak,best_week,worst_week,perfect_weeks,best_bet_hits,best_bet_total,prop_hits,prop_total,is_bot,profiles(display_name,avatar_url,last_seen_at,equipped_title_id,equipped_border_id,equipped_rank_id,career_rank_floor)"),
+            URLQueryItem(name: "select", value: "id,user_id,total_points,weekly_points,weeks_played,display_name_override,division,fieldhouse_region,ats_correct,ats_total,current_streak,best_week,worst_week,perfect_weeks,best_bet_hits,best_bet_total,prop_hits,prop_total,is_bot,is_deputy,profiles(display_name,avatar_url,last_seen_at,equipped_title_id,equipped_border_id,equipped_rank_id,career_rank_floor,founding_supporter_number)"),
             URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
             URLQueryItem(name: "order", value: "total_points.desc"),
         ]
@@ -1633,10 +2426,28 @@ enum SupabaseAPI {
         }
     }
 
+    static func setMemberDeputy(token: String, leagueId: UUID, userId: UUID, isDeputy: Bool) async throws -> MemberModerationUpdate {
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/rpc/set_member_moderation"), token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "p_league_id": leagueId.uuidString.lowercased(),
+            "p_user_id": userId.uuidString.lowercased(),
+            "p_is_moderator": NSNull(),
+            "p_locker_muted": NSNull(),
+            "p_is_deputy": isDeputy,
+        ])
+        let result = try await send(request, as: MemberModerationUpdate.self)
+        guard result.ok, result.userId == userId, result.isDeputy == isDeputy else {
+            throw RequestError(message: "The server did not confirm the deputy change.")
+        }
+        return result
+    }
+
     static func profile(token: String, userId: UUID) async throws -> Profile? {
         var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/profiles"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "select", value: "display_name,avatar_url,last_seen_at,equipped_title_id,equipped_border_id,equipped_rank_id,career_rank_floor,created_at,birthday_mmdd,birthday_locked_at"),
+            URLQueryItem(name: "select", value: "display_name,avatar_url,last_seen_at,equipped_title_id,equipped_border_id,equipped_rank_id,career_rank_floor,created_at,birthday_mmdd,birthday_locked_at,founding_supporter_number"),
             URLQueryItem(name: "id", value: "eq.\(userId.uuidString.lowercased())"),
             URLQueryItem(name: "limit", value: "1"),
         ]
@@ -1727,9 +2538,21 @@ enum SupabaseAPI {
         let achievementsURL = components.url!
         async let liveRequest = send(authorizedRequest(url: achievementsURL, token: token), as: [ProfileAchievement].self)
         async let eggRequest = easterEggFinds(token: token, userId: userId)
+        async let milestoneRequest = careerChampionMilestones(token: token, userId: userId)
         let live = try await liveRequest
         let eggs = (try? await eggRequest)?.compactMap(EasterEggEngine.achievement(for:)) ?? []
-        return LegacyCareerRecords.achievements(for: userId, merging: live + eggs)
+        let milestones = (try? await milestoneRequest)?.map(\.achievement) ?? []
+        return LegacyCareerRecords.achievements(for: userId, merging: live + eggs + milestones)
+    }
+
+    private static func careerChampionMilestones(token: String, userId: UUID) async throws -> [CareerChampionMilestone] {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/career_champion_milestones"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "triggering_league_id,achievement_code,title,flavor,achieved_at"),
+            URLQueryItem(name: "user_id", value: "eq.\(userId.uuidString.lowercased())"),
+            URLQueryItem(name: "order", value: "threshold.asc"),
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [CareerChampionMilestone].self)
     }
 
     static func easterEggProfile(token: String, userId: UUID) async throws -> EasterEggProfile {
@@ -1782,7 +2605,9 @@ enum SupabaseAPI {
             URLQueryItem(name: "order", value: "season_year.desc"),
         ]
         let live = try await send(authorizedRequest(url: components.url!, token: token), as: [ProfileTrophy].self)
-        return LegacyCareerRecords.trophies(for: userId, merging: live)
+        async let fieldhouse = projectedTrophies(token: token, resource: "fieldhouse_profile_trophies", filter: "winner_user_id", value: userId.uuidString.lowercased())
+        async let nfl = projectedTrophies(token: token, resource: "nfl_profile_trophies", filter: "winner_user_id", value: userId.uuidString.lowercased())
+        return LegacyCareerRecords.trophies(for: userId, merging: live + (await fieldhouse) + (await nfl))
     }
 
     static func leagueTrophies(token: String, leagueId: UUID) async throws -> [ProfileTrophy] {
@@ -1792,7 +2617,73 @@ enum SupabaseAPI {
             URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
             URLQueryItem(name: "order", value: "season_year.desc"),
         ]
-        return try await send(authorizedRequest(url: components.url!, token: token), as: [ProfileTrophy].self)
+        let live = try await send(authorizedRequest(url: components.url!, token: token), as: [ProfileTrophy].self)
+        async let fieldhouse = projectedTrophies(token: token, resource: "fieldhouse_profile_trophies", filter: "league_id", value: leagueId.uuidString.lowercased())
+        async let nfl = projectedTrophies(token: token, resource: "nfl_profile_trophies", filter: "league_id", value: leagueId.uuidString.lowercased())
+        return (live + (await fieldhouse) + (await nfl)).sorted { $0.seasonYear > $1.seasonYear }
+    }
+
+    static func latestLeagueSeasonCloseout(token: String, leagueId: UUID, sportId: String) async throws -> LeagueSeasonCloseout? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/league_season_closeouts"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "id,league_id,season_key,sport_id,competition_type,national_champion,league_champion_id,league_champion_ids,closed_at"),
+            URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
+            URLQueryItem(name: "sport_id", value: "eq.\(SportIdentity(sportId).sportId)"),
+            URLQueryItem(name: "competition_type", value: "eq.league"),
+            URLQueryItem(name: "order", value: "season_key.desc,closed_at.desc"),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [LeagueSeasonCloseout].self).first
+    }
+
+    static func nextSportSeasonWindow(token: String, sportId: String, after date: Date = Date()) async throws -> SportSeasonWindow? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/sport_season_windows"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "sport_id,season_key,first_event_at,season_ends_at,timing_status,display_label"),
+            URLQueryItem(name: "sport_id", value: "eq.\(SportIdentity(sportId).sportId)"),
+            URLQueryItem(name: "first_event_at", value: "gt.\(ISO8601DateFormatter().string(from: date))"),
+            URLQueryItem(name: "order", value: "first_event_at.asc"),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [SportSeasonWindow].self).first
+    }
+
+    static func relevantSportSeasonWindow(token: String, sportId: String, at date: Date = Date()) async throws -> SportSeasonWindow? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/sport_season_windows"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "sport_id,season_key,first_event_at,season_ends_at,timing_status,display_label"),
+            URLQueryItem(name: "sport_id", value: "eq.\(SportIdentity(sportId).sportId)"),
+            URLQueryItem(name: "season_ends_at", value: "gte.\(ISO8601DateFormatter().string(from: date))"),
+            URLQueryItem(name: "order", value: "first_event_at.asc"),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [SportSeasonWindow].self).first
+    }
+
+    static func sportCardWindow(token: String, sportId: String, seasonKey: Int, week: Int) async throws -> SportCardWindow? {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/sport_card_windows"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "sport_id,season_key,week_number,window_starts_at,window_ends_at,first_game_at,timing_status,display_label"),
+            URLQueryItem(name: "sport_id", value: "eq.\(SportIdentity(sportId).sportId)"),
+            URLQueryItem(name: "season_key", value: "eq.\(seasonKey)"),
+            URLQueryItem(name: "week_number", value: "eq.\(week)"),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: [SportCardWindow].self).first
+    }
+
+    /// Fieldhouse permits honest co-champions, while the legacy football shelf
+    /// has a one-winner-per-trophy key. This projection is optional until the
+    /// review-only Build 21 schema is installed, so existing CFB/NFL profiles
+    /// remain available during a staged rollout.
+    private static func projectedTrophies(token: String, resource: String, filter: String, value: String) async -> [ProfileTrophy] {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/\(resource)"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "select", value: "id,league_id,season_year,trophy_type,winner_name,winner_user_id,subtitle,notes,awarded_at,trophy_design_id"),
+            URLQueryItem(name: filter, value: "eq.\(value)"),
+            URLQueryItem(name: "order", value: "season_year.desc"),
+        ]
+        return (try? await send(authorizedRequest(url: components.url!, token: token), as: [ProfileTrophy].self)) ?? []
     }
 
     static func favoriteTeam(token: String, userId: UUID, sportId: String = "cfb") async throws -> FavoriteTeam? {
@@ -1889,49 +2780,99 @@ enum SupabaseAPI {
     static func lockerMessages(token: String, leagueId: UUID) async throws -> [LockerMessage] {
         var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/locker_messages"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
-            URLQueryItem(name: "select", value: "id,league_id,user_id,body,created_at,profiles(display_name,avatar_url,equipped_border_id),locker_message_reactions(id,user_id,emoji)"),
+            URLQueryItem(name: "select", value: "*,profiles(display_name,avatar_url,equipped_border_id),locker_message_reactions(id,user_id,emoji)"),
             URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())"),
             URLQueryItem(name: "order", value: "created_at.desc"),
             URLQueryItem(name: "limit", value: "100"),
         ]
         let rows = try await send(authorizedRequest(url: components.url!, token: token), as: [LockerMessage].self)
         return rows
-            .filter { !$0.body.hasPrefix("WR_RX|") && !$0.body.hasPrefix("WR_FUN|") && !$0.body.hasPrefix("WR_IMG|") }
+            .filter { !$0.body.hasPrefix("WR_RX|") && !$0.body.hasPrefix("WR_FUN|") }
             .reversed()
     }
 
-    static func postLockerMessage(token: String, leagueId: UUID, userId: UUID, body: String) async throws {
+    static func postLockerMessage(token: String, leagueId: UUID, userId: UUID, body: String,
+                                  id: UUID = UUID(), replyToId: UUID? = nil, imagePath: String? = nil) async throws {
         var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/locker_messages"), token: token)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("return=minimal", forHTTPHeaderField: "Prefer")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var payload: [String: Any] = [
+            "id": id.uuidString.lowercased(),
             "league_id": leagueId.uuidString.lowercased(),
             "user_id": userId.uuidString.lowercased(),
             "body": body,
-        ])
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw RequestError(message: "The room rejected that one. Try again.")
+        ]
+        if let replyToId { payload["reply_to_id"] = replyToId.uuidString.lowercased() }
+        if let imagePath { payload["image_path"] = imagePath }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw RequestError(message: "The post could not be saved. Your draft is still here. If replying, the original post may have been removed.")
+            }
+        } catch {
+            // A timed-out POST may already have succeeded. Reusing the draft ID
+            // and checking it prevents a retry from creating duplicate posts.
+            var components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+            components.queryItems = [URLQueryItem(name: "select", value: "id"),
+                                     URLQueryItem(name: "id", value: "eq.\(id.uuidString.lowercased())"),
+                                     URLQueryItem(name: "league_id", value: "eq.\(leagueId.uuidString.lowercased())")]
+            struct Receipt: Decodable { let id: UUID }
+            if let rows = try? await send(authorizedRequest(url: components.url!, token: token), as: [Receipt].self),
+               rows.contains(where: { $0.id == id }) { return }
+            throw error
         }
     }
 
-    static func deleteAccount(token: String, password: String) async throws {
+    static func deleteAccount(token: String) async throws {
         var request = URLRequest(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/delete-account"))
         request.httpMethod = "POST"
         request.setValue(SupabaseConfiguration.publishableKey, forHTTPHeaderField: "apikey")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "password": password,
             "confirmation": "BURN THE DOSSIER",
         ])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let message = (try? JSONDecoder().decode(APIError.self, from: data).message)
-                ?? "Account deletion is temporarily unavailable. Contact \(AppLinks.supportEmail) for help."
+            let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let message = payload?["blocked"] as? String == "commissioner"
+                ? "You still own a league. Transfer its commissioner role before deleting your account. Nothing has been deleted."
+                : (payload?["error"] as? String ?? payload?["message"] as? String
+                   ?? "Account deletion could not be completed. Please try again.")
             throw RequestError(message: message)
         }
+        let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard payload?["ok"] as? Bool == true, payload?["stage"] as? String == "complete" else {
+            throw RequestError(message: "Account deletion has not been confirmed. Please try again.")
+        }
+    }
+
+    static func patreonConnection(token: String) async throws -> PatreonConnectionStatus {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/patreon-oauth"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "action", value: "status")]
+        return try await send(authorizedRequest(url: components.url!, token: token), as: PatreonConnectionStatus.self)
+    }
+
+    static func startPatreonConnection(token: String) async throws -> URL {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/patreon-oauth"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "action", value: "start")]
+        var request = authorizedRequest(url: components.url!, token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        return try await send(request, as: PatreonConnectionStart.self).authorizationURL
+    }
+
+    static func disconnectPatreon(token: String) async throws {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "functions/v1/patreon-oauth"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "action", value: "disconnect")]
+        var request = authorizedRequest(url: components.url!, token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        _ = try await send(request, as: PatreonConnectionStatus.self)
     }
 
     static func reportLockerMessage(token: String, messageId: UUID, reason: String = "abuse") async throws {
@@ -2048,7 +2989,7 @@ enum SupabaseAPI {
         }
     }
 
-    static func registerPushDevice(token: String, userId: UUID, deviceToken: String) async throws {
+    static func registerPushDevice(token: String, userId: UUID, deviceToken: String, environment: String) async throws {
         var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/push_device_tokens"), resolvingAgainstBaseURL: false)!
         components.queryItems = [URLQueryItem(name: "on_conflict", value: "device_token")]
         var request = authorizedRequest(url: components.url!, token: token)
@@ -2059,12 +3000,60 @@ enum SupabaseAPI {
             "user_id": userId.uuidString.lowercased(),
             "device_token": deviceToken,
             "platform": "ios",
-            "environment": "production",
+            "environment": environment,
             "updated_at": ISO8601DateFormatter().string(from: Date()),
         ])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let message = (try? JSONDecoder().decode(APIError.self, from: data).message) ?? "This device could not register for alerts."
+            throw RequestError(message: message)
+        }
+    }
+
+    static func syncNotificationPreference(
+        token: String,
+        userId: UUID,
+        installationId: UUID,
+        authorizationStatus: String,
+        preferenceEnabled: Bool,
+        environment: String,
+        appBuild: String
+    ) async throws {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/push_notification_preferences"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "on_conflict", value: "user_id,installation_id")]
+        var request = authorizedRequest(url: components.url!, token: token)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("resolution=merge-duplicates,return=minimal", forHTTPHeaderField: "Prefer")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "user_id": userId.uuidString.lowercased(),
+            "installation_id": installationId.uuidString.lowercased(),
+            "platform": "ios",
+            "environment": environment,
+            "authorization_status": authorizationStatus,
+            "preference_enabled": preferenceEnabled,
+            "app_build": appBuild,
+            "last_seen_at": ISO8601DateFormatter().string(from: Date()),
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let message = (try? JSONDecoder().decode(APIError.self, from: data).message) ?? "Notification status could not be synchronized."
+            throw RequestError(message: message)
+        }
+    }
+
+    static func unregisterPushDevice(token: String, userId: UUID, deviceToken: String) async throws {
+        var components = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/push_device_tokens"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "user_id", value: "eq.\(userId.uuidString.lowercased())"),
+            URLQueryItem(name: "device_token", value: "eq.\(deviceToken)"),
+        ]
+        var request = authorizedRequest(url: components.url!, token: token)
+        request.httpMethod = "DELETE"
+        request.setValue("return=minimal", forHTTPHeaderField: "Prefer")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let message = (try? JSONDecoder().decode(APIError.self, from: data).message) ?? "This device could not disable alerts."
             throw RequestError(message: message)
         }
     }
@@ -2099,4 +3088,64 @@ enum SupabaseAPI {
         let division: String
     }
     private struct RequestError: LocalizedError { let message: String; var errorDescription: String? { message } }
+}
+
+extension SupabaseAPI {
+    static func postseasonTimes(token: String, league: UUID?, season: Int) async throws -> [PostseasonTime] {
+        let table = league == nil ? "cfb_playoff_schedule" : "cfb_bowl_lines"
+        var parts = URLComponents(url: SupabaseConfiguration.baseURL.appending(path: "rest/v1/" + table), resolvingAgainstBaseURL: false)!
+        var items = [URLQueryItem(name:"select",value: league == nil ? "game_id,kickoff" : "game_id,kickoff,away,home"),
+                     URLQueryItem(name:"season_key",value:"eq.\(season)")]
+        if let league { items.append(URLQueryItem(name:"league_id",value:"eq.\(league.uuidString)")) }
+        parts.queryItems = items
+        return try await send(authorizedRequest(url: parts.url!, token: token), as: [PostseasonTime].self)
+    }
+
+    static func loadPostseasonSync(token: String, league: UUID, player: UUID, season: Int) async throws -> PostseasonSync {
+        async let field = cfbPostseasonSlate(token: token, leagueId: league, seasonKey: season)
+        async let mine = cfbPostseasonEntry(token: token, leagueId: league, userId: player, seasonKey: season)
+        async let finals = cfbPostseasonResults(token: token, leagueId: league, seasonKey: season)
+        async let bowls = postseasonTimes(token: token, league: league, season: season)
+        async let playoff = postseasonTimes(token: token, league: nil, season: season)
+        async let labels = bowlLines(token: token, leagueId: league, seasonKey: season)
+        let (slate,entry,results,b,c,lines) = try await (field,mine,finals,bowls,playoff,labels)
+        guard let slate, slate.bowlGames.count == 25, slate.cfpSeeds.count == 12 else {
+            throw RequestError(message:"Waiting for the published postseason field.")
+        }
+        var times: [String:Date] = [:]
+        for row in b where slate.bowlGames.contains(where: { $0.id == row.game_id && $0.away == row.away && $0.home == row.home }) {
+            times[row.game_id] = row.date
+        }
+        for row in c { times[row.game_id] = row.date }
+        return PostseasonSync(games: slate.bowlGames, seeds: slate.cfpSeeds, bowls: entry?.bowlPicks ?? [:],
+            bracket: entry?.cfpPicks ?? [:], covers: results?.bowlResults ?? [:], winners: results?.cfpResults ?? [:],
+            lines: lines, times: times, finalBowlScore: entry?.bowlScore, finalCfpScore: entry?.cfpScore)
+    }
+
+    private struct BracketReceipt: Decodable { let picks: [String:String] }
+    static func savePostseasonChoice(token: String, league: UUID, player: UUID, season: Int,
+                                     current: PostseasonSync, id: String, team: String, playoff: Bool) async throws -> [String:String] {
+        var body: [String:Any] = ["p_league_id":league.uuidString,"p_season_key":season]
+        let name = playoff ? "save_cfb_bracket" : "confirm_cfb_bowl_picks"
+        if playoff {
+            let latest = try await cfbPostseasonEntry(token: token,leagueId: league,userId: player,seasonKey: season)
+            guard (latest?.cfpPicks ?? [:]) == current.bracket else {
+                throw RequestError(message:"Your bracket changed on another device. Refresh before choosing again.")
+            }
+            guard let picks = current.edited(id, team:team, at:Date()) else { throw RequestError(message:"this game is locked due to kickoff") }
+            body["p_picks"] = picks
+            body["p_lock"] = true
+        } else {
+            body["p_changes"] = [id:team]
+        }
+        var request = authorizedRequest(url: SupabaseConfiguration.baseURL.appending(path:"rest/v1/rpc/" + name),token:token)
+        request.httpMethod = "POST"
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject:body)
+        let saved: [String:String]
+        if playoff { saved = try await send(request,as:BracketReceipt.self).picks }
+        else { saved = try await send(request,as:[String:String].self) }
+        guard saved[id] == team else { throw RequestError(message:"Save unconfirmed. Refresh and retry.") }
+        return saved
+    }
 }
