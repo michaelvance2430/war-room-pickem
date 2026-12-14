@@ -40,4 +40,8 @@ assert.match(cloud, /cfb_postseason_entries/);
 assert.match(cloud, /bowl_locked_at/);
 assert.match(cloud, /cfp_locked_at/);
 
+assert.match(cloud, /rpc\("save_cfb_bracket"/);
+assert.doesNotMatch(cloud, /from\("cfb_postseason_entries"\)\.upsert/);
+assert.match(screen, /refreshed\.cfpLockedAt/);
+assert.match(screen, /refreshed\.cfpPicks\[id\] !== team/);
 console.log("Cloud CFB postseason player flow PASS");

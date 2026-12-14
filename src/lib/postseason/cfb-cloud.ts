@@ -65,7 +65,8 @@ export async function loadCfbPostseasonSlate(
     .eq("league_id", leagueId)
     .eq("season_key", seasonKey)
     .maybeSingle();
-  if (error || !data) return null;
+  if (error) throw new Error(error.message);
+  if (!data) return null;
   return {
     leagueId: String(data.league_id),
     seasonKey: Number(data.season_key),
@@ -142,7 +143,8 @@ export async function loadMyCfbPostseasonEntry(
     .eq("user_id", session.playerId)
     .eq("season_key", seasonKey)
     .maybeSingle();
-  if (error || !data) return null;
+  if (error) throw new Error(error.message);
+  if (!data) return null;
   return {
     bowlPicks: (data.bowl_picks || {}) as Record<string, string>,
     bowlAllocations: Object.fromEntries(
@@ -165,16 +167,17 @@ export async function saveMyCfbPostseasonEntry(input: {
 }): Promise<{ ok: boolean; error?: string }> {
   const session = getSession();
   if (!session?.leagueId || !session.playerId) return { ok: false, error: "Sign in first." };
-  const existing = await loadMyCfbPostseasonEntry(input.seasonKey);
-  const payload = {
-    league_id: session.leagueId,
-    user_id: session.playerId,
-    season_key: input.seasonKey ?? canonicalSeasonYear(),
-    cfp_picks: input.cfpPicks,
-    cfp_locked_at: existing?.cfpLockedAt || (input.lockCfp ? new Date().toISOString() : null),
-  };
-  const { error } = await createClient().from("cfb_postseason_entries").upsert(payload, {
-    onConflict: "league_id,user_id,season_key",
+  const { data, error } = await createClient().rpc("save_cfb_bracket", {
+    p_league_id: session.leagueId,
+    p_season_key: input.seasonKey ?? canonicalSeasonYear(),
+    p_picks: input.cfpPicks,
+    p_lock: !!input.lockCfp,
   });
-  return error ? { ok: false, error: error.message } : { ok: true };
+  if (error) return { ok: false, error: error.message };
+  if (!data?.picks || !!data.locked_at !== !!input.lockCfp ||
+      Object.keys(data.picks).length !== Object.keys(input.cfpPicks).length ||
+      Object.entries(input.cfpPicks).some(([id, team]) => data.picks[id] !== team)) {
+    return { ok: false, error: "Save could not be verified. Retry before leaving." };
+  }
+  return { ok: true };
 }

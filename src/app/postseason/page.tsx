@@ -110,7 +110,7 @@ export default function CfbPostseasonPage() {
   const games = slate?.bowlGames.filter(game => game.tier === tier) ?? [];
   const [confirmed, setConfirmed] = useState<Record<string, string>>({});
   const [submitted, setSubmitted] = useState(false);
-  const changes = Object.fromEntries(games.filter(game => Date.parse(kickoffs[game.id]) > now &&
+  const changes = Object.fromEntries((slate?.bowlGames ?? []).filter(game => Date.parse(kickoffs[game.id]) > now &&
     picks[game.id] && (!submitted || picks[game.id] !== confirmed[game.id])).map(game => [game.id, picks[game.id]]));
   async function confirmBowls() {
     if (!slate || busy) return;
@@ -123,7 +123,7 @@ export default function CfbPostseasonPage() {
       if (error) throw new Error(error.message);
       setConfirmed(data);
       setSubmitted(true);
-      setPicks(current => ({ ...current, ...Object.fromEntries(games.map(game => [game.id, data[game.id]])) }));
+      setPicks(data);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save picks. Try again.");
     } finally { setBusy(false); }
@@ -133,7 +133,9 @@ export default function CfbPostseasonPage() {
   const cfpLocked = !!entry?.cfpLockedAt;
 
   function chooseCfp(gameId: string, team: string) {
-    if (cfpLocked || team === "TBD" || !slate) return;
+    if (busy || cfpLocked || team === "TBD" || !slate) return;
+    setNotice(null);
+    setError(null);
     setCfpPicks((current) => sanitizeCfpPicks(slate.cfpSeeds, { ...current, [gameId]: team }));
   }
 
@@ -147,21 +149,29 @@ export default function CfbPostseasonPage() {
     setBusy(true);
     setError(null);
     setNotice(null);
-    const result = await saveMyCfbPostseasonEntry({
-      cfpPicks,
-      seasonKey: slate.seasonKey,
-      lockCfp: lock === "cfp",
-    });
-    if (!result.ok) setError(result.error || "Save failed.");
-    else {
-      const refreshed = await loadMyCfbPostseasonEntry();
+    try {
+      if (getSession()?.leagueId !== slate.leagueId) throw new Error("League changed. Reload before saving.");
+      const result = await saveMyCfbPostseasonEntry({
+        cfpPicks, seasonKey: slate.seasonKey, lockCfp: lock === "cfp",
+      });
+      if (!result.ok) throw new Error(result.error || "Save failed.");
+      const refreshed = await loadMyCfbPostseasonEntry(slate.seasonKey);
+      if (!refreshed || !!refreshed.cfpLockedAt !== !!lock ||
+          Object.keys(refreshed.cfpPicks).length !== Object.keys(cfpPicks).length ||
+          Object.entries(cfpPicks).some(([id, team]) => refreshed.cfpPicks[id] !== team)) {
+        throw new Error("Could not verify the saved bracket. Retry before leaving.");
+      }
       setEntry(refreshed);
-      setNotice(lock ? `CFP bracket locked.` : "Postseason draft saved.");
-    }
-    setBusy(false);
+      setCfpPicks(refreshed.cfpPicks);
+      setNotice(lock ? "All 11 picks saved and locked." : "CFP draft saved.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not verify the save. Retry before leaving.");
+    } finally { setBusy(false); }
   }
 
   if (loading) return <main className="mx-auto min-h-screen max-w-3xl p-6 text-sm text-muted">Opening postseason command…</main>;
+
+  if (!slate && error) return <main className="p-6"><p role="alert">{error}</p><button onClick={() => window.location.reload()}>Retry</button></main>;
 
   if (!slate) {
     return (
@@ -194,7 +204,7 @@ export default function CfbPostseasonPage() {
       </nav>
 
       {error && <p className="mt-4 rounded-xl border border-danger/40 bg-danger/10 p-3 text-sm text-danger">{error}</p>}
-      {notice && <p className="mt-4 rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm text-primary">{notice}</p>}
+
 
       {resultsDelayed && <p role="status">Score updates delayed. Retrying automatically.</p>}
       {tab === "bowls" && (
@@ -220,14 +230,15 @@ export default function CfbPostseasonPage() {
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2">{[game.away, game.home].map((team) => <button key={team} type="button" disabled={!open || busy} aria-pressed={selected === team} onClick={() => setPicks((current) => ({ ...current, [game.id]: team }))} className={`min-h-12 rounded-xl border px-2 text-left text-[11px] font-bold disabled:opacity-80 ${selected === team ? "border-primary bg-primary text-black" : "border-border"}`}>{team}</button>)}</div>
               <p className="mt-2 text-xs text-muted">{!kickoff ? "Kickoff pending" : `${new Date(kickoff).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZoneName:"short"})} · ${kickoff <= now ? selected ? "Locked at kickoff" : "Missed · 0 points" : entry?.deadHand ? "Dead Hand locked" : "Open"}`}</p>
+            {results?.bowlResults[game.id] && <p className="mt-2 text-sm font-bold">Final · {results.bowlResults[game.id] === "PUSH" ? "Push" : `${results.bowlResults[game.id]} covered`} · {confirmed[game.id] === results.bowlResults[game.id] ? "+4" : "0"} pts</p>}
             </article>
           );})}
           <div className="sticky bottom-3 rounded-xl border border-border bg-black p-3">
-            {submitted && games.some(game => confirmed[game.id]) && <p role="status" className="mb-2 text-sm text-primary">Picks locked · {games.filter(game => confirmed[game.id]).length} of {games.length} confirmed</p>}
+            {submitted && <p role="status" className="mb-2 text-sm text-primary">{Object.keys(confirmed).length} of {slate.bowlGames.length} saved across both groups · Picks locked at kickoff</p>}
             {error && <p role="alert" className="text-sm text-danger">{error}</p>}
             <button disabled={busy || !Object.keys(changes).length || entry?.deadHand} onClick={() => void confirmBowls()}
               className="min-h-12 w-full rounded-xl bg-primary font-black text-black disabled:opacity-40">
-              {busy ? "Saving…" : "Confirm picks"}
+              {busy ? "Saving…" : Object.keys(changes).length ? `Save ${Object.keys(changes).length} picks across both groups` : "No unsaved changes"}
             </button>
           </div>
 
@@ -240,8 +251,10 @@ export default function CfbPostseasonPage() {
             value={cfpPoints(entry?.cfpPicks ?? {},results.cfpResults)} />}
           {(["First Round", "Quarterfinals", "Semifinals", "National Championship"] as const).map((round, roundIndex) => {
             const ids = roundIndex === 0 ? CFB_CFP_GAME_ORDER.slice(0, 4) : roundIndex === 1 ? CFB_CFP_GAME_ORDER.slice(4, 8) : roundIndex === 2 ? CFB_CFP_GAME_ORDER.slice(8, 10) : CFB_CFP_GAME_ORDER.slice(10);
-            return <div key={round}><h2 className="mb-2 text-xs font-black uppercase tracking-[.16em] text-sky-300">{round}</h2><div className="grid gap-3 sm:grid-cols-2">{ids.map((id) => <article key={id} className="overflow-hidden rounded-xl border border-sky-300/25 bg-card">{cfpGames[id].map((team) => <button key={team} type="button" disabled={cfpLocked || team === "TBD"} onClick={() => chooseCfp(id, team)} className={`block min-h-12 w-full border-b border-border px-3 text-left text-xs font-bold last:border-0 disabled:opacity-35 ${cfpPicks[id] === team ? "bg-sky-300 text-sky-950" : ""}`}>{team}</button>)}</article>)}</div></div>;
+            return <div key={round}><h2 className="mb-2 text-xs font-black uppercase tracking-[.16em] text-sky-300">{round}</h2><div className="grid gap-3 sm:grid-cols-2">{ids.map((id) => <article key={id} className="overflow-hidden rounded-xl border border-sky-300/25 bg-card">{cfpGames[id].map((team, side) => <button key={side} type="button" disabled={busy || cfpLocked || team === "TBD"} onClick={() => chooseCfp(id, team)} className={`block min-h-12 w-full border-b border-border px-3 text-left text-xs font-bold last:border-0 disabled:opacity-35 ${cfpPicks[id] === team ? "bg-sky-300 text-sky-950" : ""}`}>{team}</button>)}{results?.cfpResults[id] && <p className="p-2 text-xs">Final · {results.cfpResults[id]} won · +{cfpPoints(entry?.cfpPicks ?? {},{[id]:results.cfpResults[id]})} pts</p>}</article>)}</div></div>;
           })}
+          {notice && <p role="status" className="text-primary">{notice}</p>}
+          {error && <p role="alert" className="text-danger">{error}</p>}
           <SaveBar busy={busy} locked={cfpLocked} ready={cfpReady} onSave={() => void persist(null)} onLock={() => void persist("cfp")} label="CFP Bracket" />
 
         </section>
@@ -252,7 +265,7 @@ export default function CfbPostseasonPage() {
 
 function SaveBar({ busy, locked, ready, onSave, onLock, label }: { busy: boolean; locked: boolean; ready: boolean; onSave: () => void; onLock: () => void; label: string }) {
   if (locked) return <p className="rounded-xl border border-primary/35 bg-primary/10 p-3 text-center text-sm font-black text-primary">{label} locked</p>;
-  return <div className="sticky bottom-3 z-20 grid grid-cols-2 gap-2 rounded-2xl border border-border bg-black/95 p-3 backdrop-blur"><button type="button" disabled={busy} onClick={onSave} className="min-h-12 rounded-xl border border-border text-sm font-bold disabled:opacity-40">Save Draft</button><button type="button" disabled={busy || !ready} onClick={onLock} className="min-h-12 rounded-xl bg-primary text-sm font-black text-black disabled:opacity-35">Lock {label}</button></div>;
+  return <div className="sticky bottom-3 z-20 grid grid-cols-2 gap-2 rounded-2xl border border-border bg-black/95 p-3 backdrop-blur"><button type="button" disabled={busy} onClick={onSave} className="min-h-12 rounded-xl border border-border text-sm font-bold disabled:opacity-40">{busy ? "Saving…" : "Save Draft"}</button><button type="button" disabled={busy || !ready} onClick={onLock} className="min-h-12 rounded-xl bg-primary text-sm font-black text-black disabled:opacity-35">Lock {label}</button></div>;
 }
 
 function Score({ label, value }: { label: string; value: number }) {
