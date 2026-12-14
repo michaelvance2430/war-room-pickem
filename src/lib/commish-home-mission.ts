@@ -31,7 +31,7 @@ import {
   loadWeekCard,
   listScoredWeekNumbers,
 } from "@/lib/cloud";
-import { seasonMaxWeek } from "@/lib/season-calendar";
+import { seasonMaxWeek, usesCfbPostseasonBoard } from "@/lib/season-calendar";
 import {
   resolveHostOpsMission,
   type HostOpsMission,
@@ -119,6 +119,9 @@ export async function resolveCommishHomeMission(): Promise<CommishHomeMission | 
       trophyReady = false;
     }
   }
+
+  // The postseason home card already links to field management. No weekly build/score task.
+  if (!trophyReady && usesCfbPostseasonBoard(sportId, week)) return null;
 
   let nextWeek: number | null = null;
   let nextWeekHasGames = false;

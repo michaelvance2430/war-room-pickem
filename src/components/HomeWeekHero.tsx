@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import CfbPostseasonHome from "@/components/CfbPostseasonHome";
 import LeagueLockTimer from "@/components/LeagueLockTimer";
 import WeeklyParticipationPulse from "@/components/WeeklyParticipationPulse";
 import type { Game } from "@/lib/types";
@@ -208,6 +209,18 @@ export default function HomeWeekHero() {
         const first = firstSeasonWeek(sport);
         const week =
           sport === "nfl" && rawWeek <= 0 ? first : Math.max(first, rawWeek);
+
+        if (usesCfbPostseasonBoard(sport, week)) {
+          // The postseason has its own slate, locks and scoring. Never reuse a weekly card.
+          setState({
+            week, truthTrusted: true, hasCard: false, games: [], gameCount: 0,
+            lockLabel: null, frozen: false, iLocked: false, rosterCount: 0,
+            scoredWeeks: scored.length, weekScored: false, isCommish: isCommissioner(),
+            isOps: isOps(), leagueCode: getLeague()?.code || null, advancedFromScored: false,
+            needsNflTeam: false, needsPridePick: false, lastWeekRecap: null,
+          });
+          return;
+        }
 
         // First paint: card + picks + NFL allegiance only (no full roster wait)
         let needsNflTeam = false;
@@ -447,7 +460,7 @@ export default function HomeWeekHero() {
     const poll = window.setInterval(() => {
       if (cancelled) return;
       setState((prev) => {
-        if (prev && prev.hasCard) return prev;
+        if (prev && (prev.hasCard || (prev.truthTrusted && usesCfbPostseasonBoard(getLeague()?.sportId, prev.week)))) return prev;
         void load();
         return prev;
       });
@@ -499,14 +512,7 @@ export default function HomeWeekHero() {
     primaryLabel = "Refresh status";
     secondaryHref = null;
   } else if (usesCfbPostseasonBoard(sportId, state.week)) {
-    title = "Bowl Mania and CFP picks";
-    body = "Open the postseason field to make or review your selections.";
-    primaryHref = "/postseason";
-    primaryLabel = "Open postseason picks";
-    if (state.isCommish) {
-      secondaryHref = "/postseason-ops";
-      secondaryLabel = "Manage postseason field";
-    }
+    return <CfbPostseasonHome key={lid + ":" + getSession()?.playerId} isCommish={state.isCommish} />;
   } else if (!state.isOps && state.needsNflTeam) {
     eyebrow = "Required · NFL";
     title = "Pick your NFL team";
@@ -635,7 +641,7 @@ export default function HomeWeekHero() {
     : "rgba(34,197,94,0.12)";
 
   const sportShort = isNfl ? "NFL" : sportId === "soccer_wwc" ? "WWC" : "CFB";
-  const visualState = state.weekScored
+  const visualState = !state.truthTrusted ? "waiting" : state.weekScored
     ? "scored"
     : state.iLocked && state.frozen
       ? "live"
