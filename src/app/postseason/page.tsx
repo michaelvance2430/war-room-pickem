@@ -220,6 +220,8 @@ export default function CfbPostseasonPage() {
         {canOperate && <Link href="/postseason-ops" className="mt-2 flex min-h-11 items-center justify-center rounded-xl bg-amber-300 font-black text-black">Commissioner Postseason Ops</Link>}
       </header>
 
+      <Link href="/scorecard" className="mt-3 inline-flex min-h-11 items-center rounded-xl border border-primary/35 px-3 text-sm font-bold text-primary">League scorecards</Link>
+
       <nav className="mt-4 grid grid-cols-2 gap-2" aria-label="Postseason pick sections">
         <button type="button" onClick={() => setTab("bowls")} className={`min-h-12 rounded-xl border text-sm font-black ${tab === "bowls" ? "border-amber-300 bg-amber-300 text-black" : "border-border"}`}>Bowl Board</button>
         <button type="button" onClick={() => setTab("cfp")} className={`min-h-12 rounded-xl border text-sm font-black ${tab === "cfp" ? "border-sky-300 bg-sky-300 text-sky-950" : "border-border"}`}>CFP Bracket ({Object.keys(entry?.cfpPicks ?? {}).length}/11)</button>
