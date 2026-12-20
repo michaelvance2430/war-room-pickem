@@ -56,6 +56,13 @@ function LeagueScorecardPage({ leagueId, sport }: { leagueId: string; sport: str
         <h1 className="mt-1 text-3xl font-black">League scorecards</h1>
       </header>
       {error && <p role="status" className="text-sm">Some scores couldn’t load. <button type="button" className="min-h-11 font-bold text-primary" onClick={() => setRetry((n) => n + 1)}>Retry</button></p>}
+      {(sport === "cfb" || sport === null) && <>
+        <LeaguePostseasonScorecard leagueId={leagueId} seasonKey={year} />
+        <nav className="flex flex-wrap gap-x-4 text-sm font-bold text-primary" aria-label="League brackets">
+          <Link href="/championship">Championship bracket</Link>
+          <Link href="/toilet-bowl">Toilet Bowl bracket</Link>
+        </nav>
+      </>}
       <section className="rounded-2xl border border-border bg-card p-4" aria-labelledby="weekly-scorecard">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 id="weekly-scorecard" className="text-xl font-black">Weekly scores</h2>
@@ -69,17 +76,10 @@ function LeagueScorecardPage({ leagueId, sport }: { leagueId: string; sport: str
         {weeks === null && !error && <p className="mt-2 text-sm text-muted" role="status">Loading scored weeks…</p>}
         {week !== null && players && <>
           <p className="mt-2 text-sm text-muted">Final scores for this week only.</p>
-          <ScoreTable players={players} score={(player) => player.weeklyPoints[week] ?? null} />
+          <ScoreTable key={week} players={players} score={(player) => player.weeklyPoints[week] ?? null} />
           <Link href={`/board?week=${week}`} className="mt-3 inline-flex min-h-11 items-center text-sm font-bold text-primary">View game breakdown</Link>
         </>}
       </section>
-      {(sport === "cfb" || sport === null) && <>
-        <LeaguePostseasonScorecard leagueId={leagueId} seasonKey={year} />
-        <nav className="flex flex-wrap gap-x-4 text-sm font-bold text-primary" aria-label="League brackets">
-          <Link href="/championship">Championship bracket</Link>
-          <Link href="/toilet-bowl">Toilet Bowl bracket</Link>
-        </nav>
-      </>}
       <section className="rounded-2xl border border-border bg-card p-4" aria-labelledby="regular-season-standings">
         <h2 id="regular-season-standings" className="text-xl font-black">Regular-season standings</h2>
         <p className="mt-1 text-sm text-muted">Saved league standings, separate from Bowl and CFP points.</p>
@@ -90,20 +90,24 @@ function LeagueScorecardPage({ leagueId, sport }: { leagueId: string; sport: str
 }
 
 function ScoreTable({ players, score }: { players: Player[]; score: (player: Player) => number | null }) {
+  const [expanded, setExpanded] = useState(false);
   const rows = players.map((player) => ({ player, points: score(player) })).sort((a, b) =>
     (b.points ?? -Infinity) - (a.points ?? -Infinity) || a.player.name.localeCompare(b.player.name)
   );
   if (!rows.length) return <p className="mt-2 text-sm text-muted">No player scores are available.</p>;
   const high = rows[0].points;
   return (
+    <>
     <table className="mt-3 w-full text-sm">
       <thead><tr className="text-muted"><th scope="col" className="text-left">Player</th><th scope="col" className="text-right">Points</th></tr></thead>
       <tbody>
-        {rows.map(({player, points}) => <tr key={player.userId} className="border-t border-border">
+        {(expanded ? rows : rows.slice(0, 6)).map(({player, points}) => <tr key={player.userId} className="border-t border-border">
           <th scope="row" className="py-2 pr-2 text-left">{player.name}{high !== null && high > 0 && points === high && <span className="ml-2 text-xs text-primary">Top score</span>}</th>
           <td className="text-right tabular-nums">{points ?? "—"}</td>
         </tr>)}
       </tbody>
     </table>
+    {rows.length > 6 && <button type="button" className="mt-1 min-h-11 text-sm font-bold text-primary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer" : "Show all " + rows.length + " players"}</button>}
+    </>
   );
 }
