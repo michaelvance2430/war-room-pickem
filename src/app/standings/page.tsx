@@ -501,7 +501,7 @@ export default function StandingsPage() {
             <h2 id="regular-season-cut" className="text-xl font-black">Frozen regular-season standings</h2>
             <p className="mt-1 text-sm text-muted">Season {frozenStandings.seasonKey} · Standings at the Week {frozenStandings.cutWeek} playoff cut, separate from postseason scoring.</p>
             <div className="my-3 flex flex-wrap gap-x-4 gap-y-2 text-sm font-bold text-primary">
-              <a href="/postseason">League postseason scorecard</a>
+              <a href="/scorecard">League scorecards</a>
               <a href="/board">Weekly scorecards</a>
             </div>
             <table className="w-full text-sm">
