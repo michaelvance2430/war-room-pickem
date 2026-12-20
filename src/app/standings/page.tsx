@@ -12,6 +12,7 @@
 
 import { useState, useEffect, Fragment, useMemo } from "react";
 import { useRouter } from "next/navigation";
+import type { FrozenPostseasonSnapshot } from "@/lib/postseason/cloud";
 import SwingBadge from "@/components/SwingBadge";
 import CrownAndShame from "@/components/CrownAndShame";
 import {
@@ -90,6 +91,7 @@ function compareForPulse(a: Player, b: Player): number {
 
 export default function StandingsPage() {
   const router = useRouter();
+  const [frozenStandings, setFrozenStandings] = useState<FrozenPostseasonSnapshot | null>(null);
   const [players, setPlayers] = useState<Player[]>([]);
   const [loading, setLoading] = useState(true);
   /** Competitive crown/PTS table — production + official scores only */
@@ -230,6 +232,7 @@ export default function StandingsPage() {
             "@/lib/postseason/cloud"
           );
           const snapshot = await loadFrozenPostseasonSnapshot();
+          if (!cancelled) setFrozenStandings(snapshot);
           if (!cancelled && snapshot) {
             setPostseasonFieldById(
               Object.fromEntries(
@@ -241,7 +244,10 @@ export default function StandingsPage() {
             );
           }
         } catch {
-          if (!cancelled) setPostseasonFieldById(null);
+          if (!cancelled) {
+            setPostseasonFieldById(null);
+            setFrozenStandings(null);
+          }
         }
 
         // Regular-season pulse: pick lock counts (privacy-safe)
@@ -487,6 +493,31 @@ export default function StandingsPage() {
                 </div>
               </>
             )}
+          </section>
+        )}
+
+        {isCfb && frozenStandings && frozenStandings.leagueId === getSession()?.leagueId && (
+          <section className="mb-6 rounded-2xl border border-border bg-card p-4" aria-labelledby="regular-season-cut">
+            <h2 id="regular-season-cut" className="text-xl font-black">Frozen regular-season standings</h2>
+            <p className="mt-1 text-sm text-muted">Season {frozenStandings.seasonKey} · Standings at the Week {frozenStandings.cutWeek} playoff cut, separate from postseason scoring.</p>
+            <div className="my-3 flex flex-wrap gap-x-4 gap-y-2 text-sm font-bold text-primary">
+              <a href="/postseason">League postseason scorecard</a>
+              <a href="/board">Weekly scorecards</a>
+            </div>
+            <table className="w-full text-sm">
+              <thead><tr className="text-muted"><th scope="col" className="text-left">Rank</th><th scope="col" className="text-left">Player</th><th scope="col" className="text-right">Points</th></tr></thead>
+              <tbody>
+                {[...frozenStandings.participants]
+                  .sort((a, b) => (a.standingsRankAtCut ?? Infinity) - (b.standingsRankAtCut ?? Infinity) || a.displayName.localeCompare(b.displayName))
+                  .map((player) => (
+                    <tr key={player.userId} className="border-t border-border">
+                      <td className="py-2 tabular-nums">{player.standingsRankAtCut ?? "—"}</td>
+                      <th scope="row" className="py-2 pr-2 text-left">{player.displayName}</th>
+                      <td className="text-right tabular-nums">{player.seasonPointsAtCut ?? "—"}</td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
           </section>
         )}
 
