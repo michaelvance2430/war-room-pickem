@@ -3,12 +3,12 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import LeaguePostseasonScorecard from "@/components/LeaguePostseasonScorecard";
-import { loadLeaguePlayers } from "@/lib/cloud";
+import { loadLeagueStandings } from "@/lib/cloud";
 import { getLeague, getSession } from "@/lib/league";
 import { listBracketScoredWeekNumbers } from "@/lib/postseason/cloud";
 import { canonicalSeasonYear } from "@/lib/postseason/season-identity";
 import { weekTitle } from "@/lib/dates";
-import type { Player } from "@/lib/types";
+type Player = Awaited<ReturnType<typeof loadLeagueStandings>>[number];
 
 export default function ScorecardPage() {
   const [league, setLeague] = useState<{ id: string; sport: string | null } | null>(null);
@@ -35,16 +35,16 @@ function LeagueScorecardPage({ leagueId, sport }: { leagueId: string; sport: str
   useEffect(() => {
     let active = true;
     setError(false);
-    void Promise.allSettled([loadLeaguePlayers("LeagueScorecardPage"), listBracketScoredWeekNumbers()])
+    void Promise.allSettled([loadLeagueStandings(), listBracketScoredWeekNumbers()])
       .then(([roster, scored]) => {
         if (!active || getSession()?.leagueId !== leagueId) return;
-        if (roster.status === "fulfilled") setPlayers(roster.value);
+        if (roster.status === "fulfilled" && roster.value.length) setPlayers(roster.value);
         if (scored.status === "fulfilled") {
           const available = [...new Set(scored.value)].sort((a, b) => b - a);
           setWeeks(available);
           setWeek((previous) => previous != null && available.includes(previous) ? previous : available[0] ?? null);
         }
-        if (roster.status === "rejected" || scored.status === "rejected") setError(true);
+        if (roster.status === "rejected" || !roster.value.length || scored.status === "rejected") setError(true);
       });
     return () => { active = false; };
   }, [leagueId, retry]);
@@ -73,7 +73,13 @@ function LeagueScorecardPage({ leagueId, sport }: { leagueId: string; sport: str
           <Link href={`/board?week=${week}`} className="mt-3 inline-flex min-h-11 items-center text-sm font-bold text-primary">View game breakdown</Link>
         </>}
       </section>
-      {(sport === "cfb" || sport === null) && <LeaguePostseasonScorecard leagueId={leagueId} seasonKey={year} />}
+      {(sport === "cfb" || sport === null) && <>
+        <LeaguePostseasonScorecard leagueId={leagueId} seasonKey={year} />
+        <nav className="flex flex-wrap gap-x-4 text-sm font-bold text-primary" aria-label="League brackets">
+          <Link href="/championship">Championship bracket</Link>
+          <Link href="/toilet-bowl">Toilet Bowl bracket</Link>
+        </nav>
+      </>}
       <section className="rounded-2xl border border-border bg-card p-4" aria-labelledby="regular-season-standings">
         <h2 id="regular-season-standings" className="text-xl font-black">Regular-season standings</h2>
         <p className="mt-1 text-sm text-muted">Saved league standings, separate from Bowl and CFP points.</p>
@@ -93,7 +99,7 @@ function ScoreTable({ players, score }: { players: Player[]; score: (player: Pla
     <table className="mt-3 w-full text-sm">
       <thead><tr className="text-muted"><th scope="col" className="text-left">Player</th><th scope="col" className="text-right">Points</th></tr></thead>
       <tbody>
-        {rows.map(({player, points}) => <tr key={player.id} className="border-t border-border">
+        {rows.map(({player, points}) => <tr key={player.userId} className="border-t border-border">
           <th scope="row" className="py-2 pr-2 text-left">{player.name}{high !== null && high > 0 && points === high && <span className="ml-2 text-xs text-primary">Top score</span>}</th>
           <td className="text-right tabular-nums">{points ?? "—"}</td>
         </tr>)}
